@@ -28,9 +28,12 @@ function unpack(r) {
   if(r.isError || !r.structuredContent) throw Error(JSON.stringify(r.content))
   return r.structuredContent
 }
+// AI chooses the scenario and supplies reviewed bindings. Keep the step loop in codemode.
+// For isolated multi-round runs, replace test_plan with test_campaign and bind reset too.
 let run = unpack(await tools.mcp__auto_scheduler__test_plan({spec}))
+try {
 while(run.next) {
-  const {token,tool,waitMs} = run.next
+  const {token,tool,waitMs,args,phase} = run.next
   if(waitMs) {
     run = unpack(await tools.mcp__auto_scheduler__test_step_wait({id:run.id,token}))
     continue
@@ -39,12 +42,17 @@ while(run.next) {
   try {
     const execute = drivers.get(tool)
     if(!execute) throw Error("unapproved driver")
-    data = await execute()
+    data = await execute(args,phase)
+    if(phase==="reset" && data?.reset!==true) throw Error("reset not confirmed")
   } catch {
     error = "driver failed: " + tool
   }
   run = unpack(await tools.mcp__auto_scheduler__test_step({id:run.id,token,data,error}))
 }
 const report = unpack(await tools.mcp__auto_scheduler__test_report({id:run.id}))
-await tools.mcp__auto_scheduler__test_close({id:run.id})
+// Review summary, gaps, and untried alternatives before proposing additional scenarios.
 return report
+} finally {
+  // Keep interrupted runs for test_report; never blindly repeat a pending write.
+  if(run.status!=="running") await tools.mcp__auto_scheduler__test_close({id:run.id})
+}

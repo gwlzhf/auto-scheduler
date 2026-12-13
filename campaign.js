@@ -1,7 +1,7 @@
 import { randomUUID, randomBytes, createHash } from 'node:crypto'
 import { mkdirSync, existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
-import { Run, plan } from './engine.js'
+import { Run, plan, matrix } from './engine.js'
 
 // Hosts supply a fixture reset, never a shell command. The frontier holds references only.
 export class Campaign {
@@ -13,6 +13,15 @@ export class Campaign {
     this.reset = reset
     this.maxRounds = maxRounds
     this.rounds = []
+    this.rows = this.spec.requirements.map((r) => ({
+      id: r.id,
+      status: 'unverified',
+      attempts: 0,
+      verified: 0,
+      waiting: [],
+      gap: 'not started',
+      untried: r.actions.map((_, i) => i),
+    }))
     this.frontier = new Map()
     this.attempted = new Set()
     this.nodes = new Set()
@@ -71,12 +80,29 @@ export class Campaign {
     }
     this.frontier.set(edge, [...sequence.map(({ ref, hash }) => ({ ref, hash })), { hash, ref }])
   }
-  report() {
+  // Keep only bounded counters and action indices, never snapshot values.
+  mergeRows(run, rows = this.rows) {
+    for (const [i, row] of run.coverageRows().entries()) {
+      const total = rows[i]
+      if (row.status !== 'unverified' || total.status === 'unverified') {
+        total.status = row.status
+        total.gap = row.gap
+        total.waiting = row.waiting
+      }
+      total.attempts += row.attempts
+      total.verified += row.verified
+      total.untried = total.untried.filter((index) => row.untried.includes(index))
+    }
+  }
+  report(withMatrix = false) {
+    const rows = withMatrix && this.run && !this.run.status ? structuredClone(this.rows) : this.rows
+    if (rows !== this.rows) this.mergeRows(this.run, rows)
     return {
       id: this.id,
       status: this.status ?? 'running',
       reason: this.reason,
       calls: this.calls,
+      ...(this.status || withMatrix ? matrix(rows) : {}),
       round: this.rounds.length + (this.status ? 0 : 1),
       coverage: {
         states: this.nodes.size,
@@ -94,7 +120,8 @@ export class Campaign {
     if (!this.run) {
       if (!this.next || this.next.token !== args.token) throw Error('Stale reset')
       this.calls++
-      if (args.error || args.data?.reset !== true) return this.finish('error', 'reset not confirmed')
+      if (args.error || args.data?.reset !== true)
+        return this.finish('error', 'reset not confirmed')
       this.next = undefined
       this.run = new Run(this.spec)
       this.run.secret = this.secret
@@ -112,6 +139,7 @@ export class Campaign {
     }
     if (run.previous) this.nodes.add(run.previous)
     if (!run.status) return
+    this.mergeRows(run)
     this.rounds.push({
       status: run.status,
       reason: run.reason,
@@ -121,7 +149,8 @@ export class Campaign {
     this.checkpoint()
     if (run.status !== 'passed' && run.reason !== 'no enabled action')
       return this.finish(run.status, run.reason)
-    if (run.sequence.length < this.prefix.length) return this.finish('incomplete', 'branch unavailable')
+    if (run.sequence.length < this.prefix.length)
+      return this.finish('incomplete', 'branch unavailable')
     if (!this.frontier.size) {
       if (this.truncated) return this.finish('incomplete', 'frontier limit')
       if (this.rounds.some((r) => r.status !== 'passed'))

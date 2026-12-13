@@ -4,6 +4,9 @@ import { isDeepStrictEqual } from 'node:util'
 
 const name = z.string().min(1).max(128)
 const value = z.union([z.string(), z.number(), z.boolean()])
+const capture = z
+  .record(name, name)
+  .refine((v) => Object.keys(v).length <= 32, 'Too many snapshots')
 const predicate = z
   .strictObject({
     path: name,
@@ -12,10 +15,11 @@ const predicate = z
     op: z.enum(['eq', 'contains', 'gte', 'lte']),
     expected: value.optional(),
     otherPath: name.optional(),
+    snapshot: name.optional(),
   })
   .refine(
-    (p) => (p.expected === undefined) !== (p.otherPath === undefined),
-    'Supply expected or otherPath',
+    (p) => [p.expected, p.otherPath, p.snapshot].filter((v) => v !== undefined).length === 1,
+    'Supply exactly one of expected, otherPath or snapshot',
   )
 export const conditions = z.union([predicate, z.array(predicate).min(1).max(32)])
 const call = z.strictObject({ tool: name, args: z.record(z.string(), z.unknown()) })
@@ -50,6 +54,7 @@ export const plan = z
     explore: z.boolean().default(false),
     strategy: z.enum(['coverage', 'random', 'novelty', 'depth', 'mixed']).default('coverage'),
     diagnostics: name.optional(),
+    capture: capture.optional(),
     record: z.boolean().default(false),
     disclose: z.array(name).max(32).default([]),
     observe: z
@@ -62,6 +67,7 @@ export const plan = z
         z.strictObject({
           id: name,
           goal: name,
+          capture: capture.optional(),
           requires: z.array(name).max(50).default([]),
           actions: z.array(action).min(1).max(30),
           check: conditions,
@@ -80,6 +86,19 @@ export const plan = z
       new Set(p.observe.map((o) => o.key)).size === p.observe.length,
     'Duplicate id/key',
   )
+  .refine((p) => {
+    const keys = Object.keys(p.capture ?? {})
+    const references = [...p.always]
+    for (const r of p.requirements) {
+      keys.push(...Object.keys(r.capture ?? {}))
+      references.push(...list(r.check))
+      for (const a of r.actions) if (a.when) references.push(...list(a.when))
+    }
+    const known = new Set(keys)
+    return (
+      known.size === keys.length && references.every((c) => !c.snapshot || known.has(c.snapshot))
+    )
+  }, 'Duplicate or unknown snapshot name')
   .refine((p) => {
     const done = new Set()
     for (const r of p.requirements)
@@ -109,22 +128,27 @@ function read(state, path) {
     .reduce((v, k) => (v != null && Object.hasOwn(v, k) ? v[k] : undefined), state)
 }
 const list = (p) => (Array.isArray(p) ? p : [p])
-function check(state, p) {
+function reference(state, p, snapshots) {
+  if (p.snapshot) return snapshots.get(p.snapshot)
+  return p.otherPath ? read(state, p.otherPath) : p.expected
+}
+function check(state, p, snapshots) {
   const a = read(state, p.path),
-    b = p.otherPath ? read(state, p.otherPath) : p.expected
+    b = reference(state, p, snapshots)
   if (a == null || b == null) return false
   if (p.op === 'eq') return typeof a !== 'object' && a === b
   if (p.op === 'contains') return typeof a === 'string' && typeof b === 'string' && a.includes(b)
   return typeof a === 'number' && typeof b === 'number' && (p.op === 'gte' ? a >= b : a <= b)
 }
 // Keep only diagnostic types, never observed values, expected literals or driver errors.
-function evidence(state, conditions) {
+function evidence(state, conditions, snapshots) {
   return list(conditions).map((p, index) => ({
     index,
     op: p.op,
     actualType: typeof read(state, p.path),
-    referenceType: typeof (p.otherPath ? read(state, p.otherPath) : p.expected),
-    pass: check(state, p),
+    referenceType: typeof reference(state, p, snapshots),
+    ...(p.snapshot ? { snapshot: p.snapshot } : {}),
+    pass: check(state, p, snapshots),
   }))
 }
 function variants(a) {
@@ -158,9 +182,26 @@ export const diagnostics = [
 ]
 const targets = z.array(z.string().regex(/^[a-zA-Z0-9_:-]{1,128}$/)).max(128)
 
+export function matrix(rows) {
+  const gaps = rows
+    .filter((r) => r.status !== 'passed')
+    .map(({ id, gap, waiting }) => ({ id, reason: gap, waiting }))
+  return {
+    matrix: rows,
+    gaps,
+    summary: {
+      total: rows.length,
+      passed: rows.length - gaps.length,
+      failed: rows.filter((r) => r.status === 'failed').length,
+      unverified: rows.filter((r) => r.status === 'unverified').length,
+    },
+  }
+}
 export class Run {
   constructor(spec, clock = () => performance.now(), replay = null) {
     this.spec = plan.parse(spec)
+    this.snapshots = new Map()
+    this.blocked = new Map()
     this.clock = clock
     this.frames = []
     this.recordBytes = 0
@@ -192,6 +233,19 @@ export class Run {
     if (this.trace.length >= this.spec.budget) return this.finish('incomplete', 'budget')
     this.next = { token: randomUUID(), phase, tool, args, key, requirement: this.active?.id }
   }
+  capture(fields, entry) {
+    for (const [key, path] of Object.entries(fields ?? {})) {
+      const v = read(this.state, path)
+      if (!['string', 'number', 'boolean'].includes(typeof v)) {
+        this.finish('incomplete', { violation: 'missing capture', snapshot: key })
+        return false
+      }
+      this.snapshots.set(key, v)
+      entry.captured ??= []
+      entry.captured.push(key)
+    }
+    return true
+  }
   detail(p) {
     if (!p) return {}
     const visible = (path) => this.spec.disclose.includes(path)
@@ -203,12 +257,13 @@ export class Run {
           : '[missing or non-scalar]'
     return {
       property: p.label ?? p.path,
+      ...(p.snapshot ? { snapshot: p.snapshot } : {}),
       path: p.path,
       op: p.op,
       severity: p.severity,
       actual: visible(p.path) ? safe(read(this.state, p.path)) : '[redacted]',
       expected:
-        visible(p.path) && (!p.otherPath || visible(p.otherPath))
+        !p.snapshot && visible(p.path) && (!p.otherPath || visible(p.otherPath))
           ? safe(p.otherPath ? read(this.state, p.otherPath) : p.expected)
           : '[redacted]',
     }
@@ -218,14 +273,42 @@ export class Run {
     this.status = status
     this.reason = reason
     this.state = null
+    this.snapshots.clear()
   }
-  report() {
+  coverageRows() {
+    return this.spec.requirements.map((r) => {
+      const attempts = this.sequence.filter((s) => s.ref.id === r.id)
+      const verified = this.trace.filter((t) => t.verified === r.id).length
+      const failed = this.status === 'failed' && this.active?.id === r.id
+      const waiting = r.requires.filter((id) => !this.passed.has(id))
+      const status = failed ? 'failed' : verified ? 'passed' : 'unverified'
+      let gap
+      if (failed) gap = this.reason?.violation ?? 'failed'
+      else if (!verified) {
+        if (waiting.length) gap = 'dependency'
+        else if (this.reason === 'no enabled action') gap = this.blocked.get(r.id) ?? this.reason
+        else if (typeof this.reason === 'string') gap = this.reason
+        else gap = this.reason?.violation ?? (this.status ? 'stopped' : 'pending')
+      }
+      return {
+        id: r.id,
+        status,
+        attempts: attempts.length,
+        verified,
+        gap,
+        waiting,
+        untried: r.actions.map((_, i) => i).filter((i) => !attempts.some((s) => s.ref.index === i)),
+      }
+    })
+  }
+  report(withMatrix = false) {
     const waitMs = Math.max(0, Math.ceil(this.notBefore - this.clock()))
     return {
       id: this.id,
       status: this.status ?? 'running',
       reason: this.reason,
       calls: this.trace.length,
+      ...(this.status || withMatrix ? matrix(this.coverageRows()) : {}),
       passed: [...this.passed],
       pending: this.spec.requirements.filter((r) => !this.passed.has(r.id)).map((r) => r.id),
       coverage: {
@@ -268,9 +351,15 @@ export class Run {
     if (phase === 'act') return this.observe()
     this.state[key] = data
     if (this.queue.length) return this.issue(this.queue.shift(), 'observe')
+    if (!this.sequence.length && !this.capture(this.spec.capture, entry)) return
     const projection = this.spec.statePaths?.map((p) => read(this.state, p)) ?? this.state
     const hash = createHmac('sha256', this.secret)
-      .update(JSON.stringify(projection, canonical))
+      .update(
+        JSON.stringify(
+          this.snapshots.size ? [projection, Object.fromEntries(this.snapshots)] : projection,
+          canonical,
+        ),
+      )
       .digest('hex')
       .slice(0, 24)
     this.nodes.add(hash)
@@ -296,7 +385,7 @@ export class Run {
         if (count) return this.finish('failed', { violation: 'diagnostic', property, index })
       }
     }
-    entry.invariants = evidence(this.state, this.spec.always)
+    entry.invariants = evidence(this.state, this.spec.always, this.snapshots)
     const invariant = entry.invariants.findIndex((x) => !x.pass)
     if (invariant >= 0)
       return this.finish('failed', {
@@ -311,7 +400,7 @@ export class Run {
     const r = this.active
     const elapsed = now - this.start
     entry.elapsedMs = Math.round(elapsed)
-    entry.checks = evidence(this.state, r.check)
+    entry.checks = evidence(this.state, r.check, this.snapshots)
     const bad = entry.checks.findIndex((x) => !x.pass)
     this.lastMismatch = this.detail(list(r.check)[bad])
     if (bad < 0) this.since ??= now
@@ -348,13 +437,20 @@ export class Run {
         : this.spec.strategy
     entry.strategy = strategy
     let best
+    this.blocked.clear()
     const forced = this.branch?.prefix[this.sequence.length]
     if (forced && forced.hash !== hash) return this.finish('incomplete', 'reset state diverged')
     for (const r of this.spec.requirements) {
       if (!r.requires.every((id) => this.passed.has(id))) continue
       r.actions.forEach((a, index) => {
-        if (a.after && a.after !== this.lastVerified) return
-        if (a.when && !list(a.when).every((p) => check(this.state, p))) return
+        if (a.after && a.after !== this.lastVerified) {
+          this.blocked.set(r.id, 'after')
+          return
+        }
+        if (a.when && !list(a.when).every((p) => check(this.state, p, this.snapshots))) {
+          this.blocked.set(r.id, 'guard')
+          return
+        }
         const available = a.choices && read(this.state, a.choices.path)
         let values = variants(a)
         if (a.discover) {
@@ -362,6 +458,11 @@ export class Run {
           if (!result.success) return this.finish('error', 'invalid discovered targets')
           values = [...new Set(result.data)].sort()
         }
+        if (
+          !values.length ||
+          (a.choices && !values.some((v) => Array.isArray(available) && available.includes(v)))
+        )
+          this.blocked.set(r.id, 'no candidates')
         values.forEach((value, variant) => {
           if (a.discover)
             variant = createHmac('sha256', this.secret).update(value).digest('hex').slice(0, 24)
@@ -401,6 +502,7 @@ export class Run {
         ? this.finish('passed')
         : this.finish('incomplete', 'no enabled action')
     const { r, a, ref, value, edge, key, visits } = best
+    if (!this.capture(r.capture, entry)) return
     this.lastMismatch = undefined
     this.visits.set(edge, visits + 1)
     this.used.add(JSON.stringify([r.id, ref.index]))

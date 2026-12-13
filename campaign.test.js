@@ -130,7 +130,14 @@ test('MCP native wait, offline virtual timing and public diagnostics', async (t)
     disclose: ['ui.stage'],
     requirements: [{ ...task('open', 1), withinMs: 2000, pollMs: 25, holdMs: 20 }],
   }
-  let r = await invoke('test_campaign', { spec: single, reset }),
+  const withHistory = {
+    ...single,
+    capture: { before: 'ui.stage' },
+    requirements: [
+      { ...single.requirements[0], check: { path: 'ui.stage', op: 'eq', snapshot: 'before' } },
+    ],
+  }
+  let r = await invoke('test_campaign', { spec: withHistory, reset }),
     waits = 0
   while (r.next) {
     const { phase, token, waitMs } = r.next
@@ -147,6 +154,10 @@ test('MCP native wait, offline virtual timing and public diagnostics', async (t)
   }
   assert.equal(r.status, 'passed')
   assert.ok(waits >= 1)
+  assert.equal(r.summary.passed, 1)
+  const report = await invoke('test_report', { id: r.id })
+  assert.equal(report.matrix[0].verified, 1)
+  assert.deepEqual(report.gaps, [])
   assert.equal((await invoke('test_replay', { id: r.id })).status, 'passed')
   const neg = new Run({ ...single, requirements: [task('open', 5)] })
   drive(neg)

@@ -1,6 +1,6 @@
 {
   "name": "auto-scheduler",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Requirement-driven MCP test scheduler for Pi codemode",
   "bin": {
     "auto-scheduler": "index.js"

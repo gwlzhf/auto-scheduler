@@ -11,7 +11,7 @@ import { offline } from './offline.js'
 import { connectTester, drive } from './batch.js'
 import { Run, plan, conditions } from './engine.js'
 
-const server = new McpServer({ name: 'auto-scheduler', version: '1.3.0' })
+const server = new McpServer({ name: 'auto-scheduler', version: '1.4.0' })
 const runs = new Map()
 function register(name, description, inputSchema, fn) {
   server.registerTool(name, { description, inputSchema }, async (args, extra) => {
@@ -122,16 +122,21 @@ register(
     return job.report()
   },
 )
-register('test_report', 'Return coverage and ordered state/action trace.', { id }, ({ id }) => {
-  const run = get(id)
-  return {
-    ...run.report(),
-    trace: run.trace,
-    rounds: run.rounds,
-    evidenceSaved: run.saved,
-    graph: run.nodes && { nodes: [...run.nodes], edges: run.edges },
-  }
-})
+register(
+  'test_report',
+  'Return requirement matrix, gaps, coverage and ordered state/action trace.',
+  { id },
+  ({ id }) => {
+    const run = get(id)
+    return {
+      ...run.report(true),
+      trace: run.trace,
+      rounds: run.rounds,
+      evidenceSaved: run.saved,
+      graph: run.nodes && { nodes: [...run.nodes], edges: run.edges },
+    }
+  },
+)
 register('test_close', 'Discard run and pending step.', { id }, ({ id }) => ({
   closed: runs.delete(id),
 }))

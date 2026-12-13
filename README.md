@@ -1,8 +1,37 @@
-# Auto Scheduler MCP 1.3.0
+# Auto Scheduler MCP 1.4.0
 
 从 1.2.0 升级：启动命令改为 `auto-scheduler`。可以保留原 Pi 注册名 `test_scheduler`，此时示例的 `auto_scheduler` 需替换为原注册名。
 
-[GitHub Releases](https://github.com/gwlzhf/auto-scheduler/releases) 提供安装包及 SHA-256 校验文件。下载后用 `sha256sum -c auto-scheduler-1.3.0.tgz.sha256` 或 PowerShell `Get-FileHash .\auto-scheduler-1.3.0.tgz` 比对，再运行 `npm install -g ./auto-scheduler-1.3.0.tgz`。
+[GitHub Releases](https://github.com/gwlzhf/auto-scheduler/releases) 提供安装包及 SHA-256 校验文件。下载后用 `sha256sum -c auto-scheduler-1.4.0.tgz.sha256` 或 PowerShell `Get-FileHash .\auto-scheduler-1.4.0.tgz` 比对，再运行 `npm install -g ./auto-scheduler-1.4.0.tgz`。
+
+## 推荐流程：AI + Pi codemode + scheduler
+
+AI 把验收条件拆为独立需求 ID、提供审核过的 MCP 驱动与断言；用 `pi-example.txt` 的 codemode 循环跑 test_plan 或 test_campaign，复用宿主已连接的 C#、JS 或 CDP 工具，无需 HTTP 配置。AI 根据报告判断业务语义、补充漏测场景再跑。只在隔离环境做多轮回溯，reset 必须实际恢复并核实。下方 test_batch 是可选的独立执行方式。
+
+### 历史快照和跨状态断言
+
+例如，编辑后取消，验证正文、标题、修改标记。示例工具名是宿主白名单别名：
+
+```json
+{
+  "capture":{"initialTitle":"ui.title"},
+  "observe":[{"key":"ui","tool":"readNote","args":{}}],
+  "requirements":[
+    {"id":"edit","goal":"编辑正文","capture":{"oldBody":"ui.body"},
+     "actions":[{"tool":"editBody","args":{}}],
+     "check":{"path":"ui.dirty","op":"eq","expected":true}},
+    {"id":"cancel","goal":"取消后恢复标题和正文","requires":["edit"],
+     "actions":[{"tool":"cancelEdit","args":{},"after":"edit"}],
+     "check":[{"path":"ui.title","op":"eq","snapshot":"initialTitle"},
+              {"path":"ui.body","op":"eq","snapshot":"oldBody"},
+              {"path":"ui.dirty","op":"eq","expected":false}]}
+  ]
+}
+```
+
+- 顶层 capture 在每轮首个完整观测后采集；需求 capture 在该需求每次派发动作前采集，重试观察不会覆盖。仅支持字符串、数值、布尔值，每处最多 32 项，名称全计划唯一。缺失、null 或对象阻止派发，返回 incomplete。每轮独立重建，不跨 reset。快照参与状态哈希，不在报告输出原值；record:true 仍会在进程内保留原始观测。
+- check、when、always 的比较值恰选 expected、otherPath、snapshot 之一；尚未采集的引用不匹配。用 requires 保证顺序；always 从首次观测就生效，宜引用顶层快照。离线重放时从观察帧重新采集。
+- test_report 和结束响应提供 summary（total/passed/failed/unverified）、matrix（每个需求的 status、派发次数 attempts、验证通过次数 verified、未尝试动作下标 untried）、gaps（未通过需求的 reason、等待依赖 waiting）。原因含 guard、after、no candidates、dependency、budget 和断言错误等。campaign 跨轮累计，曾通过后又失败以失败为准。单个需求的动作是备选项；每个必测场景请独立声明 ID。矩阵不推断未声明的业务规则，也不替代整体 status、分支剩余量或全局异常检查。
 
 ## 自主探索：C# / JS 共用 MCP tester
 
@@ -39,7 +68,7 @@
 
 ## 维护与发布
 
-推送 main 或提交 PR 时运行三平台测试。发布时同步更新 package.json、package-lock.json、index.js 中的版本，提交并推送 main，再执行 `git tag v1.3.0` 和 `git push origin v1.3.0`（替换为新版本号）。仅匹配版本的 v 标签且全部测试通过才创建 GitHub Release，不执行 npm publish。 如果标签事件未触发，请在 Actions → Test and release → Run workflow 选择对应的 v 标签（不是 main）手动执行。
+推送 main 或提交 PR 时运行三平台测试。发布时同步更新 package.json、package-lock.json、index.js 中的版本，提交并推送 main，再执行 `git tag v1.4.0` 和 `git push origin v1.4.0`（替换为新版本号）。仅匹配版本的 v 标签且全部测试通过才创建 GitHub Release，不执行 npm publish。 如果标签事件未触发，请在 Actions → Test and release → Run workflow 选择对应的 v 标签（不是 main）手动执行。
 
 ## 1.2：回溯与离线分析
 
@@ -90,7 +119,7 @@
 - 设置服务环境变量 TEST_SCHEDULER_EVIDENCE_DIR 后，属性失败时写入 <id>.json，test_report.evidenceSaved 标示结果。只保存类型、条件索引、判断、计时、编号和状态摘要，不保存输入、实际值、错误文本。运行中的 next.args 和内存报告不是脱敏文件。
 - 仅隔离环境中，对所有参与动作均声明 replaySafe:true 的失败计划调用 test_shrink({id,reset:{tool:"fixtureReset",args:{}},maxTrials:20})。用返回的新 id 继续 test_step 循环；每次 phase:reset 必须实际重置成功后提交 data:{reset:true}，其余阶段同普通测试。先复现原失败，再分块删除，直到单步删除也不能复现或达到试验预算。reduced 返回原计划的需求 id、动作 index、变体 variant（从零开始），不是全局最短保证。每轮各有原计划 budget；不要对真实消息发送、支付等操作启用。关闭原任务和缩减任务需各调用一次 test_close。
 
-本地包安装：`npm install -g ./auto-scheduler-1.3.0.tgz`。MCP 命令 `auto-scheduler`，参数为空；Windows 宿主不能直接启动 .cmd 时使用 `node`，参数为 `npm root -g` 输出目录下的 `auto-scheduler/index.js` 绝对路径。更新后重启宿主。卸载：`npm uninstall -g auto-scheduler`。
+本地包安装：`npm install -g ./auto-scheduler-1.4.0.tgz`。MCP 命令 `auto-scheduler`，参数为空；Windows 宿主不能直接启动 .cmd 时使用 `node`，参数为 `npm root -g` 输出目录下的 `auto-scheduler/index.js` 绝对路径。更新后重启宿主。卸载：`npm uninstall -g auto-scheduler`。
 
 Node.js 22+，stdio。Windows、macOS、Linux 使用同一入口。在本目录执行 `npm ci`、`npm test`。宿主中注册服务名 `auto_scheduler`，command 为 `node`，args 为 `["/absolute/path/auto-scheduler/index.js"]`（Windows 可用 `C:/.../index.js`）。保持同一服务进程。未自动修改宿主配置。
 
