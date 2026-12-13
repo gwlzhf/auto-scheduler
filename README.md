@@ -1,12 +1,45 @@
-# Auto Scheduler MCP 1.2.1
+# Auto Scheduler MCP 1.3.0
 
 从 1.2.0 升级：启动命令改为 `auto-scheduler`。可以保留原 Pi 注册名 `test_scheduler`，此时示例的 `auto_scheduler` 需替换为原注册名。
 
-[GitHub Releases](https://github.com/gwlzhf/auto-scheduler/releases) 提供安装包及 SHA-256 校验文件。下载后用 `sha256sum -c auto-scheduler-1.2.1.tgz.sha256` 或 PowerShell `Get-FileHash .\auto-scheduler-1.2.1.tgz` 比对，再运行 `npm install -g ./auto-scheduler-1.2.1.tgz`。
+[GitHub Releases](https://github.com/gwlzhf/auto-scheduler/releases) 提供安装包及 SHA-256 校验文件。下载后用 `sha256sum -c auto-scheduler-1.3.0.tgz.sha256` 或 PowerShell `Get-FileHash .\auto-scheduler-1.3.0.tgz` 比对，再运行 `npm install -g ./auto-scheduler-1.3.0.tgz`。
+
+## 自主探索：C# / JS 共用 MCP tester
+
+`test_batch({spec, timeoutMs:45000})` 在服务端连续调用 dotnet-host 的 HTTP MCP `tools/call → tester`，不直接执行代码，不需要 AI 逐步转发。支持同一计划混用 C#（ITestFixture）和 JS（Jint）。单批单路径，调用次数含观察；需要重置回溯时仍用 test_campaign。结束后 test_report({id}) 查看轨迹，test_close({id}) 释放。
+
+给 auto-scheduler 设置环境变量 `TEST_SCHEDULER_MCP_CONFIG`，值为可信 JSON 文件绝对路径。端口改为本机 McpTestAgent 的 HTTP 端口。以下为协议示例，替换示例状态和断言为真实宿主的可用动作查询和执行代码：
+
+```json
+{
+  "url":"http://localhost:12345/mcp",
+  "tools":{
+    "snapshot":{"phase":"observe","testType":"js","code":"ctx.assertTrue(true, 'state:' + JSON.stringify({ready:true, targets:['open']}));"},
+    "interact":{"phase":"act","testType":"csharp","arg":"target","code":"public class Probe : ITestFixture { public System.Threading.Tasks.Task ExecuteAsync(ITestContext ctx) { var id = __ARG_JSON__; ctx.AssertTrue(id == \\"open\\", \\"allowed\\"); return System.Threading.Tasks.Task.CompletedTask; } }"}
+  }
+}
+```
+
+对应 spec：
+
+```json
+{
+  "strategy":"mixed", "explore":true, "budget":51,
+  "observe":[{"key":"ui","tool":"snapshot","args":{}}],
+  "requirements":[{"id":"ui","goal":"探索可用动作",
+    "actions":[{"tool":"interact","args":{},"repeatable":true,"discover":{"path":"ui.targets","arg":"target"}}],
+    "check":{"path":"ui.ready","op":"eq","expected":true}}]
+}
+```
+
+- 两种语言的观察脚本都用一条成功断言的名称传递 `state:` 加 JSON。C# 用 `ctx.AssertTrue(true, "state:" + json)`；JS 用上例。每次重新读取 targets，最多 128 个稳定 ID（字母数字、下划线、冒号、短横线，1–128 字符）。不自动遍历 WPF 控件，宿主应只返回可测试的动作，执行前重新检查权限和状态。discover 必须 repeatable，不与 choices/boundary 混用。支持 test_plan 和 test_campaign。
+- 服务端别名绑定固定 phase、语言和代码，不接受计划下发代码。每个别名支持零个或一个标量参数；仅将 __ARG_JSON__ 放在普通表达式的完整字面量位置，不要放进字符串、注释或拼接执行代码。只在隔离夹具使用；超时中断 MCP 请求，不保证撤销宿主已执行的操作。已有 Pi MCP 连接可继续用 pi-example.txt 的循环，将 drivers 绑定到 tester；服务端独立批量模式需要 HTTP 端点。
+- 默认检查 tester 编译错误、运行错误和断言失败，MCP 通信失败为 error。若需应用级异常检查，设 `diagnostics:"ui.errors"`，观察脚本每次额外提供 `errors:{consoleErrors:0,exceptions:0,unhandledRejections:0,httpErrors:0,crashes:0}`；非零失败，缺失或非法计数报错。不会自动订阅应用日志。
+- strategy：coverage（默认，少访问优先）、random（候选均匀随机）、novelty（目标状态低频优先）、depth（偏向首次到达较深的目标，非严格 DFS）、mixed（按种子每步抽选，覆盖 40%，其余各 20%）。均遵守 guard、预算、重放和完成条件，不保证穷举。
 
 ## 维护与发布
 
-推送 main 或提交 PR 时运行三平台测试。发布时同步更新 package.json、package-lock.json、index.js 中的版本，提交并推送 main，再执行 `git tag v1.2.1` 和 `git push origin v1.2.1`（替换为新版本号）。仅匹配版本的 v 标签且全部测试通过才创建 GitHub Release，不执行 npm publish。 如果标签事件未触发，请在 Actions → Test and release → Run workflow 选择对应的 v 标签（不是 main）手动执行。
+推送 main 或提交 PR 时运行三平台测试。发布时同步更新 package.json、package-lock.json、index.js 中的版本，提交并推送 main，再执行 `git tag v1.3.0` 和 `git push origin v1.3.0`（替换为新版本号）。仅匹配版本的 v 标签且全部测试通过才创建 GitHub Release，不执行 npm publish。 如果标签事件未触发，请在 Actions → Test and release → Run workflow 选择对应的 v 标签（不是 main）手动执行。
 
 ## 1.2：回溯与离线分析
 
@@ -57,7 +90,7 @@
 - 设置服务环境变量 TEST_SCHEDULER_EVIDENCE_DIR 后，属性失败时写入 <id>.json，test_report.evidenceSaved 标示结果。只保存类型、条件索引、判断、计时、编号和状态摘要，不保存输入、实际值、错误文本。运行中的 next.args 和内存报告不是脱敏文件。
 - 仅隔离环境中，对所有参与动作均声明 replaySafe:true 的失败计划调用 test_shrink({id,reset:{tool:"fixtureReset",args:{}},maxTrials:20})。用返回的新 id 继续 test_step 循环；每次 phase:reset 必须实际重置成功后提交 data:{reset:true}，其余阶段同普通测试。先复现原失败，再分块删除，直到单步删除也不能复现或达到试验预算。reduced 返回原计划的需求 id、动作 index、变体 variant（从零开始），不是全局最短保证。每轮各有原计划 budget；不要对真实消息发送、支付等操作启用。关闭原任务和缩减任务需各调用一次 test_close。
 
-本地包安装：`npm install -g ./auto-scheduler-1.2.1.tgz`。MCP 命令 `auto-scheduler`，参数为空；Windows 宿主不能直接启动 .cmd 时使用 `node`，参数为 `npm root -g` 输出目录下的 `auto-scheduler/index.js` 绝对路径。更新后重启宿主。卸载：`npm uninstall -g auto-scheduler`。
+本地包安装：`npm install -g ./auto-scheduler-1.3.0.tgz`。MCP 命令 `auto-scheduler`，参数为空；Windows 宿主不能直接启动 .cmd 时使用 `node`，参数为 `npm root -g` 输出目录下的 `auto-scheduler/index.js` 绝对路径。更新后重启宿主。卸载：`npm uninstall -g auto-scheduler`。
 
 Node.js 22+，stdio。Windows、macOS、Linux 使用同一入口。在本目录执行 `npm ci`、`npm test`。宿主中注册服务名 `auto_scheduler`，command 为 `node`，args 为 `["/absolute/path/auto-scheduler/index.js"]`（Windows 可用 `C:/.../index.js`）。保持同一服务进程。未自动修改宿主配置。
 

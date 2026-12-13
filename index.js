@@ -8,9 +8,10 @@ import { Shrink } from './shrink.js'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Campaign } from './campaign.js'
 import { offline } from './offline.js'
+import { connectTester, drive } from './batch.js'
 import { Run, plan, conditions } from './engine.js'
 
-const server = new McpServer({ name: 'auto-scheduler', version: '1.2.1' })
+const server = new McpServer({ name: 'auto-scheduler', version: '1.3.0' })
 const runs = new Map()
 function register(name, description, inputSchema, fn) {
   server.registerTool(name, { description, inputSchema }, async (args, extra) => {
@@ -24,6 +25,62 @@ function get(id) {
   if (!run) throw Error('Unknown run')
   return run
 }
+function saveEvidence(run) {
+  const dir = process.env.TEST_SCHEDULER_EVIDENCE_DIR
+  if (dir && run.status === 'failed') {
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      const steps = run.trace.map(({ phase, state, elapsedMs, invariants, checks, selected }) => ({
+        phase,
+        state,
+        elapsedMs,
+        invariants,
+        checks,
+        action: selected && [
+          run.spec.requirements.findIndex((r) => r.id === selected.id),
+          selected.index,
+          selected.variant,
+        ],
+      }))
+      const { violation, index, invariant } = run.reason
+      writeFileSync(
+        join(dir, run.id + '.json'),
+        JSON.stringify({ violation, index, invariant, steps }),
+        { flag: 'wx', mode: 0o600 },
+      )
+      run.saved = true
+    } catch {
+      run.saved = false
+    }
+  }
+}
+let busy = false
+register(
+  'test_batch',
+  'Execute a bounded plan via allowlisted dotnet-host MCP tester bindings (C# / JS).',
+  { spec: plan, timeoutMs: z.number().int().min(100).max(300000).default(45000) },
+  async ({ spec, timeoutMs }, extra) => {
+    if (busy || runs.size >= 32) throw Error('Batch busy or run limit reached')
+    if (!process.env.TEST_SCHEDULER_MCP_CONFIG) throw Error('Configure TEST_SCHEDULER_MCP_CONFIG')
+    const run = new Run(spec)
+    const signal = AbortSignal.any([extra.signal, AbortSignal.timeout(timeoutMs)])
+    busy = true
+    try {
+      const execute = connectTester(process.env.TEST_SCHEDULER_MCP_CONFIG)
+      await drive(run, execute, signal)
+    } catch {
+      run.finish(
+        'error',
+        signal.aborted ? 'batch interrupted' : 'MCP configuration or driver error',
+      )
+    } finally {
+      runs.set(run.id, run)
+      busy = false
+      saveEvidence(run)
+    }
+    return run.report()
+  },
+)
 register(
   'test_plan',
   'Start a bounded test. Execute next through the host MCP allowlist, then call test_step.',
@@ -42,33 +99,7 @@ register(
   (args) => {
     const run = get(args.id)
     run.submit(args)
-    const dir = process.env.TEST_SCHEDULER_EVIDENCE_DIR
-    if (dir && run.status === 'failed') {
-      try {
-        mkdirSync(dir, { recursive: true, mode: 0o700 })
-        const steps = run.trace.map(({ phase, state, elapsedMs, invariants, checks, selected }) => ({
-          phase,
-          state,
-          elapsedMs,
-          invariants,
-          checks,
-          action: selected && [
-            run.spec.requirements.findIndex((r) => r.id === selected.id),
-            selected.index,
-            selected.variant,
-          ],
-        }))
-        const { violation, index, invariant } = run.reason
-        writeFileSync(
-          join(dir, run.id + '.json'),
-          JSON.stringify({ violation, index, invariant, steps }),
-          { flag: 'wx', mode: 0o600 },
-        )
-        run.saved = true
-      } catch {
-        run.saved = false
-      }
-    }
+    saveEvidence(run)
     return run.report()
   },
 )

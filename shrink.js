@@ -16,6 +16,7 @@ export class Shrink {
     )
       throw Error('Requires failed run with only replaySafe actions')
     this.id = randomUUID()
+    this.secret = source.secret
     this.spec = source.spec
     this.target = signature(source)
     this.best = source.sequence.map((s) => s.ref)
@@ -53,6 +54,7 @@ export class Shrink {
       if (args.error || args.data?.reset !== true) return this.finish('error', 'reset not confirmed')
       this.next = undefined
       this.trial = new Run(this.spec, undefined, this.candidate)
+      this.trial.secret = this.secret
       return
     }
     this.trial.submit(args)

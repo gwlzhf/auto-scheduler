@@ -29,6 +29,7 @@ export function offline(source, { checks = {}, shrink = false, maxTrials = 40 } 
       () => t,
       actions.map((g) => g.ref),
     )
+    run.secret = source.secret
     for (const group of [groups[0], ...actions]) {
       const origin = t
       for (const frame of group.frames) {

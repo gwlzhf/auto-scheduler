@@ -35,8 +35,11 @@ const action = call.extend({
   after: name.optional(),
   repeatable: z.boolean().default(false),
   replaySafe: z.boolean().default(false),
+  discover: z.strictObject({ path: name, arg: name }).optional(),
   boundary: boundary.optional(),
-  choices: z.strictObject({ arg: name, path: name, allow: z.array(value).min(1).max(32) }).optional(),
+  choices: z
+    .strictObject({ arg: name, path: name, allow: z.array(value).min(1).max(32) })
+    .optional(),
 })
 const duration = z.number().int().min(1).max(300000)
 export const plan = z
@@ -45,6 +48,8 @@ export const plan = z
     budget: z.number().int().min(1).max(500).default(50),
     statePaths: z.array(name).min(1).max(64).optional(),
     explore: z.boolean().default(false),
+    strategy: z.enum(['coverage', 'random', 'novelty', 'depth', 'mixed']).default('coverage'),
+    diagnostics: name.optional(),
     record: z.boolean().default(false),
     disclose: z.array(name).max(32).default([]),
     observe: z
@@ -78,7 +83,8 @@ export const plan = z
   .refine((p) => {
     const done = new Set()
     for (const r of p.requirements)
-      if (r.actions.some((a) => a.after && !p.requirements.some((x) => x.id === a.after))) return false
+      if (r.actions.some((a) => a.after && !p.requirements.some((x) => x.id === a.after)))
+        return false
     for (let i = 0; i < p.requirements.length; i++)
       for (const r of p.requirements) if (r.requires.every((id) => done.has(id))) done.add(r.id)
     return done.size === p.requirements.length
@@ -88,13 +94,19 @@ export const plan = z
       p.requirements.every(
         (r) =>
           (!r.holdMs || r.holdMs < r.withinMs) &&
-          r.actions.every((a) => !a.boundary || (a.repeatable && !a.choices)),
+          r.actions.every(
+            (a) =>
+              (!a.discover || (a.repeatable && !a.boundary && !a.choices)) &&
+              (!a.boundary || (a.repeatable && !a.choices)),
+          ),
       ),
-    'holdMs requires a longer withinMs; boundary requires repeatable and excludes choices',
+    'holdMs requires a longer withinMs; boundary/discover require repeatable and exclude other generators',
   )
 
 function read(state, path) {
-  return path.split('.').reduce((v, k) => (v != null && Object.hasOwn(v, k) ? v[k] : undefined), state)
+  return path
+    .split('.')
+    .reduce((v, k) => (v != null && Object.hasOwn(v, k) ? v[k] : undefined), state)
 }
 const list = (p) => (Array.isArray(p) ? p : [p])
 function check(state, p) {
@@ -137,6 +149,15 @@ function canonical(_, v) {
     )
   return v
 }
+export const diagnostics = [
+  'consoleErrors',
+  'exceptions',
+  'unhandledRejections',
+  'httpErrors',
+  'crashes',
+]
+const targets = z.array(z.string().regex(/^[a-zA-Z0-9_:-]{1,128}$/)).max(128)
+
 export class Run {
   constructor(spec, clock = () => performance.now(), replay = null) {
     this.spec = plan.parse(spec)
@@ -152,6 +173,9 @@ export class Run {
     this.sequence = []
     this.nodes = new Set()
     this.edges = []
+    this.destinations = new Map()
+    this.frequency = new Map()
+    this.depth = new Map()
     this.visits = new Map()
     this.discovered = new Set()
     this.used = new Set()
@@ -229,7 +253,8 @@ export class Run {
         error: !!error,
       }
       this.recordBytes += Buffer.byteLength(JSON.stringify(frame))
-      if (this.recordBytes > 8 * 1024 * 1024) return this.finish('error', 'recording exceeded 8 MiB')
+      if (this.recordBytes > 8 * 1024 * 1024)
+        return this.finish('error', 'recording exceeded 8 MiB')
       this.frames.push(frame)
     }
     if (error) return this.finish('error', 'driver error')
@@ -249,6 +274,9 @@ export class Run {
       .digest('hex')
       .slice(0, 24)
     this.nodes.add(hash)
+    if (!this.depth.has(hash)) this.depth.set(hash, this.sequence.length)
+    this.frequency.set(hash, (this.frequency.get(hash) ?? 0) + 1)
+    if (this.source) this.destinations.set(this.sequence.at(-1).edge, hash)
     entry.state = hash
     if (this.source || (this.previous && this.previous !== hash)) {
       this.edges.push({
@@ -259,6 +287,15 @@ export class Run {
       this.source = null
     }
     this.previous = hash
+    if (this.spec.diagnostics) {
+      const counters = read(this.state, this.spec.diagnostics)
+      for (const [index, property] of diagnostics.entries()) {
+        const count = counters?.[property]
+        if (!Number.isSafeInteger(count) || count < 0)
+          return this.finish('error', 'invalid diagnostics: ' + property)
+        if (count) return this.finish('failed', { violation: 'diagnostic', property, index })
+      }
+    }
     entry.invariants = evidence(this.state, this.spec.always)
     const invariant = entry.invariants.findIndex((x) => !x.pass)
     if (invariant >= 0)
@@ -301,6 +338,15 @@ export class Run {
     const complete = this.passed.size === this.spec.requirements.length
     if (this.replay && this.sequence.length === this.replay.length)
       return complete ? this.finish('passed') : this.finish('incomplete', 'replay exhausted')
+    const random = () => {
+      this.seed = (Math.imul(this.seed, 1664525) + 1013904223) >>> 0
+      return this.seed / 4294967296
+    }
+    const strategy =
+      this.spec.strategy === 'mixed'
+        ? ['coverage', 'coverage', 'random', 'novelty', 'depth'][Math.floor(random() * 5)]
+        : this.spec.strategy
+    entry.strategy = strategy
     let best
     const forced = this.branch?.prefix[this.sequence.length]
     if (forced && forced.hash !== hash) return this.finish('incomplete', 'reset state diverged')
@@ -310,7 +356,15 @@ export class Run {
         if (a.after && a.after !== this.lastVerified) return
         if (a.when && !list(a.when).every((p) => check(this.state, p))) return
         const available = a.choices && read(this.state, a.choices.path)
-        variants(a).forEach((value, variant) => {
+        let values = variants(a)
+        if (a.discover) {
+          const result = targets.safeParse(read(this.state, a.discover.path))
+          if (!result.success) return this.finish('error', 'invalid discovered targets')
+          values = [...new Set(result.data)].sort()
+        }
+        values.forEach((value, variant) => {
+          if (a.discover)
+            variant = createHmac('sha256', this.secret).update(value).digest('hex').slice(0, 24)
           if (a.choices && (!Array.isArray(available) || !available.includes(value))) return
           const ref = { id: r.id, index, variant }
           const key = JSON.stringify(ref),
@@ -328,16 +382,20 @@ export class Run {
             if (forced && !isDeepStrictEqual(forced.ref, ref)) return
             if (!forced) this.branch.offer(this.sequence, hash, ref, edge)
           }
-          this.seed = (Math.imul(this.seed, 1664525) + 1013904223) >>> 0
+          const target = this.destinations.get(edge)
+          let cost = visits
+          if (strategy === 'novelty') cost = this.frequency.get(target) ?? 0
+          if (strategy === 'depth') cost = target ? 501 - this.depth.get(target) : 0
           const score =
-            (this.passed.has(r.id) ? 1000 : 0) +
-            visits +
-            (this.branch?.seen.has(edge) ? 500 : 0) +
-            this.seed / 4294967296
+            random() +
+            (strategy === 'random'
+              ? 0
+              : (this.passed.has(r.id) ? 1000 : 0) + cost + (this.branch?.seen.has(edge) ? 500 : 0))
           if (!best || score < best.score) best = { score, r, a, value, ref, edge, key, visits }
         })
       })
     }
+    if (this.status) return
     if (!best)
       return complete && !this.replay
         ? this.finish('passed')
@@ -352,7 +410,7 @@ export class Run {
     this.since = undefined
     this.start = this.clock()
     entry.selected = ref
-    const generator = a.boundary ?? a.choices
+    const generator = a.boundary ?? a.choices ?? a.discover
     this.issue(
       { tool: a.tool, args: generator ? { ...a.args, [generator.arg]: value } : a.args },
       'act',
