@@ -1,8 +1,8 @@
 {
-  "name": "test-scheduler",
-  "version": "1.2.0",
+  "name": "auto-scheduler",
+  "version": "1.2.1",
   "description": "Requirement-driven MCP test scheduler for Pi codemode",
-  "bin": { "test-scheduler": "index.js" },
+  "bin": { "auto-scheduler": "index.js" },
   "files": ["index.js", "engine.js", "shrink.js", "campaign.js", "offline.js", "pi-example.txt"],
   "private": true,
   "main": "index.js",

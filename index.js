@@ -10,7 +10,7 @@ import { Campaign } from './campaign.js'
 import { offline } from './offline.js'
 import { Run, plan, conditions } from './engine.js'
 
-const server = new McpServer({ name: 'test-scheduler', version: '1.2.0' })
+const server = new McpServer({ name: 'auto-scheduler', version: '1.2.1' })
 const runs = new Map()
 function register(name, description, inputSchema, fn) {
   server.registerTool(name, { description, inputSchema }, async (args, extra) => {

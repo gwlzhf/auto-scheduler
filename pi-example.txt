@@ -1,4 +1,4 @@
-// Pi codemode body. Register the scheduler as test_scheduler; verify tool names via api first.
+// Pi codemode body. Register the scheduler as auto_scheduler; verify tool names via api first.
 const spec = {
   budget: 12,
   observe: [{key:"ui",tool:"snapshot",args:{}}],
@@ -28,11 +28,11 @@ function unpack(r) {
   if(r.isError || !r.structuredContent) throw Error(JSON.stringify(r.content))
   return r.structuredContent
 }
-let run = unpack(await tools.mcp__test_scheduler__test_plan({spec}))
+let run = unpack(await tools.mcp__auto_scheduler__test_plan({spec}))
 while(run.next) {
   const {token,tool,waitMs} = run.next
   if(waitMs) {
-    run = unpack(await tools.mcp__test_scheduler__test_step_wait({id:run.id,token}))
+    run = unpack(await tools.mcp__auto_scheduler__test_step_wait({id:run.id,token}))
     continue
   }
   let data = null, error
@@ -43,8 +43,8 @@ while(run.next) {
   } catch {
     error = "driver failed: " + tool
   }
-  run = unpack(await tools.mcp__test_scheduler__test_step({id:run.id,token,data,error}))
+  run = unpack(await tools.mcp__auto_scheduler__test_step({id:run.id,token,data,error}))
 }
-const report = unpack(await tools.mcp__test_scheduler__test_report({id:run.id}))
-await tools.mcp__test_scheduler__test_close({id:run.id})
+const report = unpack(await tools.mcp__auto_scheduler__test_report({id:run.id}))
+await tools.mcp__auto_scheduler__test_close({id:run.id})
 return report

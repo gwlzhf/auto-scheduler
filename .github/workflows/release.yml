@@ -1,5 +1,6 @@
 name: Test and release
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     tags: ['v*']
@@ -49,10 +50,10 @@ jobs:
           test "$GITHUB_REF_NAME" = "v$version"
           grep -F "version: '$version'" index.js
           npm pack --ignore-scripts
-          sha256sum "test-scheduler-$version.tgz" > "test-scheduler-$version.tgz.sha256"
+          sha256sum "auto-scheduler-$version.tgz" > "auto-scheduler-$version.tgz.sha256"
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-            --title "Test Scheduler $GITHUB_REF_NAME" *.tgz *.tgz.sha256
+            --title "Auto Scheduler $GITHUB_REF_NAME" *.tgz *.tgz.sha256
