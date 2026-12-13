@@ -1,12 +1,25 @@
-# Auto Scheduler MCP 1.4.0
+# Auto Scheduler MCP 1.4.1
 
 从 1.2.0 升级：启动命令改为 `auto-scheduler`。可以保留原 Pi 注册名 `test_scheduler`，此时示例的 `auto_scheduler` 需替换为原注册名。
 
-[GitHub Releases](https://github.com/gwlzhf/auto-scheduler/releases) 提供安装包及 SHA-256 校验文件。下载后用 `sha256sum -c auto-scheduler-1.4.0.tgz.sha256` 或 PowerShell `Get-FileHash .\auto-scheduler-1.4.0.tgz` 比对，再运行 `npm install -g ./auto-scheduler-1.4.0.tgz`。
+[GitHub Releases](https://github.com/gwlzhf/auto-scheduler/releases) 提供安装包及 SHA-256 校验文件。下载后用 `sha256sum -c auto-scheduler-1.4.1.tgz.sha256` 或 PowerShell `Get-FileHash .\auto-scheduler-1.4.1.tgz` 比对，再运行 `npm install -g ./auto-scheduler-1.4.1.tgz`。
 
-## 推荐流程：AI + Pi codemode + scheduler
+## 使用已有的 MCP 工具
 
-AI 把验收条件拆为独立需求 ID、提供审核过的 MCP 驱动与断言；用 `pi-example.txt` 的 codemode 循环跑 test_plan 或 test_campaign，复用宿主已连接的 C#、JS 或 CDP 工具，无需 HTTP 配置。AI 根据报告判断业务语义、补充漏测场景再跑。只在隔离环境做多轮回溯，reset 必须实际恢复并核实。下方 test_batch 是可选的独立执行方式。
+Auto Scheduler 负责决定下一步做什么、检查结果并生成报告。使用 `test_plan` 或 `test_campaign` 时，由宿主调用已有工具，不需要安装指定的浏览器或后端 MCP，也不需要配置 HTTP 端点。
+
+例如，验证“点击帮助后出现使用说明”只需要读取页面和点击按钮。任选一种能完成这两步的工具即可：
+
+| 计划中的别名 | [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp)（CDP） | [Playwright MCP](https://github.com/microsoft/playwright-mcp) |
+| --- | --- | --- |
+| `snapshot` | `take_snapshot` 读取页面 | `browser_snapshot` 读取页面 |
+| `openHelp` | `click` 使用最新快照中的按钮 UID | `browser_click` 使用最新快照中的元素引用 |
+
+表中两列是替代方案。也可以使用其他 MCP 或本地测试接口，只要把别名绑定到允许的操作，并返回断言需要的数据。调度器不会自动发现或选择下游工具。
+
+1. 让 AI 把验收条件拆成独立的需求 ID，确认当前宿主有哪些工具可用。
+2. 在宿主中为每个别名编写驱动。Pi 用户可参考 [pi-example.txt](./pi-example.txt)，按实际工具名和返回格式替换 `drivers`，保留调度循环。
+3. 用 `test_plan` 跑一轮，根据 `test_report` 补充漏测场景。只有在能可靠重置并验证初始状态的隔离环境中，才用 `test_campaign` 多轮回溯。
 
 ### 历史快照和跨状态断言
 
@@ -33,21 +46,9 @@ AI 把验收条件拆为独立需求 ID、提供审核过的 MCP 驱动与断言
 - check、when、always 的比较值恰选 expected、otherPath、snapshot 之一；尚未采集的引用不匹配。用 requires 保证顺序；always 从首次观测就生效，宜引用顶层快照。离线重放时从观察帧重新采集。
 - test_report 和结束响应提供 summary（total/passed/failed/unverified）、matrix（每个需求的 status、派发次数 attempts、验证通过次数 verified、未尝试动作下标 untried）、gaps（未通过需求的 reason、等待依赖 waiting）。原因含 guard、after、no candidates、dependency、budget 和断言错误等。campaign 跨轮累计，曾通过后又失败以失败为准。单个需求的动作是备选项；每个必测场景请独立声明 ID。矩阵不推断未声明的业务规则，也不替代整体 status、分支剩余量或全局异常检查。
 
-## 自主探索：C# / JS 共用 MCP tester
+## 自主探索：根据当前状态选择动作
 
-`test_batch({spec, timeoutMs:45000})` 在服务端连续调用 dotnet-host 的 HTTP MCP `tools/call → tester`，不直接执行代码，不需要 AI 逐步转发。支持同一计划混用 C#（ITestFixture）和 JS（Jint）。单批单路径，调用次数含观察；需要重置回溯时仍用 test_campaign。结束后 test_report({id}) 查看轨迹，test_close({id}) 释放。
-
-给 auto-scheduler 设置环境变量 `TEST_SCHEDULER_MCP_CONFIG`，值为可信 JSON 文件绝对路径。端口改为本机 McpTestAgent 的 HTTP 端口。以下为协议示例，替换示例状态和断言为真实宿主的可用动作查询和执行代码：
-
-```json
-{
-  "url":"http://localhost:12345/mcp",
-  "tools":{
-    "snapshot":{"phase":"observe","testType":"js","code":"ctx.assertTrue(true, 'state:' + JSON.stringify({ready:true, targets:['open']}));"},
-    "interact":{"phase":"act","testType":"csharp","arg":"target","code":"public class Probe : ITestFixture { public System.Threading.Tasks.Task ExecuteAsync(ITestContext ctx) { var id = __ARG_JSON__; ctx.AssertTrue(id == \\"open\\", \\"allowed\\"); return System.Threading.Tasks.Task.CompletedTask; } }"}
-  }
-}
-```
+用 `test_plan` 或 `test_campaign` 时，宿主的 `snapshot` 驱动每次读取当前状态，返回例如 `{"ready":true,"targets":["open"]}`。`interact` 驱动接收 `args.target`，重新确认目标可用且在白名单内，再调用实际工具。这里的 `open` 是稳定的动作 ID，不是可能随页面更新而失效的元素引用。
 
 对应 spec：
 
@@ -61,14 +62,20 @@ AI 把验收条件拆为独立需求 ID、提供审核过的 MCP 驱动与断言
 }
 ```
 
-- 两种语言的观察脚本都用一条成功断言的名称传递 `state:` 加 JSON。C# 用 `ctx.AssertTrue(true, "state:" + json)`；JS 用上例。每次重新读取 targets，最多 128 个稳定 ID（字母数字、下划线、冒号、短横线，1–128 字符）。不自动遍历 WPF 控件，宿主应只返回可测试的动作，执行前重新检查权限和状态。discover 必须 repeatable，不与 choices/boundary 混用。支持 test_plan 和 test_campaign。
-- 服务端别名绑定固定 phase、语言和代码，不接受计划下发代码。每个别名支持零个或一个标量参数；仅将 __ARG_JSON__ 放在普通表达式的完整字面量位置，不要放进字符串、注释或拼接执行代码。只在隔离夹具使用；超时中断 MCP 请求，不保证撤销宿主已执行的操作。已有 Pi MCP 连接可继续用 pi-example.txt 的循环，将 drivers 绑定到 tester；服务端独立批量模式需要 HTTP 端点。
-- 默认检查 tester 编译错误、运行错误和断言失败，MCP 通信失败为 error。若需应用级异常检查，设 `diagnostics:"ui.errors"`，观察脚本每次额外提供 `errors:{consoleErrors:0,exceptions:0,unhandledRejections:0,httpErrors:0,crashes:0}`；非零失败，缺失或非法计数报错。不会自动订阅应用日志。
+- `discover` 从最新观测的 `ui.targets` 中读取最多 128 个稳定 ID（字母、数字、下划线、冒号、短横线，长度 1–128）。必须设置 `repeatable:true`，不能与 `choices` 或 `boundary` 混用。
 - strategy：coverage（默认，少访问优先）、random（候选均匀随机）、novelty（目标状态低频优先）、depth（偏向首次到达较深的目标，非严格 DFS）、mixed（按种子每步抽选，覆盖 40%，其余各 20%）。均遵守 guard、预算、重放和完成条件，不保证穷举。
+
+### 可选：服务端批量执行
+
+`test_batch({spec, timeoutMs:45000})` 只适用于提供兼容 `tester` 工具的 HTTP MCP 服务，不能直接调用普通浏览器 MCP。使用上面的宿主驱动流程可跳过本节。
+
+将 `TEST_SCHEDULER_MCP_CONFIG` 指向可信 JSON 配置文件的绝对路径。配置中的 `url` 指定 HTTP MCP 端点，`tools` 为各别名固定 `phase`、`testType`（`js` 或 `csharp`）和 `code`。观察脚本通过成功断言的名称返回 `state:` 加 JSON。动作可用 `arg` 指定一个标量参数，用独立的 `__ARG_JSON__` 表达式接收，不要拼接执行代码。仅在隔离环境使用，超时不保证撤销已执行的操作。
+
+单批只跑一条路径。结束后用 `test_report({id})` 查看轨迹，`test_close({id})` 释放会话。
 
 ## 维护与发布
 
-推送 main 或提交 PR 时运行三平台测试。发布时同步更新 package.json、package-lock.json、index.js 中的版本，提交并推送 main，再执行 `git tag v1.4.0` 和 `git push origin v1.4.0`（替换为新版本号）。仅匹配版本的 v 标签且全部测试通过才创建 GitHub Release，不执行 npm publish。 如果标签事件未触发，请在 Actions → Test and release → Run workflow 选择对应的 v 标签（不是 main）手动执行。
+推送 main 或提交 PR 时运行三平台测试。发布时同步更新 package.json、package-lock.json、index.js 中的版本，提交并推送 main，再执行 `git tag v1.4.1` 和 `git push origin v1.4.1`（替换为新版本号）。仅匹配版本的 v 标签且全部测试通过才创建 GitHub Release，不执行 npm publish。 如果标签事件未触发，请在 Actions → Test and release → Run workflow 选择对应的 v 标签（不是 main）手动执行。
 
 ## 1.2：回溯与离线分析
 
@@ -119,20 +126,20 @@ AI 把验收条件拆为独立需求 ID、提供审核过的 MCP 驱动与断言
 - 设置服务环境变量 TEST_SCHEDULER_EVIDENCE_DIR 后，属性失败时写入 <id>.json，test_report.evidenceSaved 标示结果。只保存类型、条件索引、判断、计时、编号和状态摘要，不保存输入、实际值、错误文本。运行中的 next.args 和内存报告不是脱敏文件。
 - 仅隔离环境中，对所有参与动作均声明 replaySafe:true 的失败计划调用 test_shrink({id,reset:{tool:"fixtureReset",args:{}},maxTrials:20})。用返回的新 id 继续 test_step 循环；每次 phase:reset 必须实际重置成功后提交 data:{reset:true}，其余阶段同普通测试。先复现原失败，再分块删除，直到单步删除也不能复现或达到试验预算。reduced 返回原计划的需求 id、动作 index、变体 variant（从零开始），不是全局最短保证。每轮各有原计划 budget；不要对真实消息发送、支付等操作启用。关闭原任务和缩减任务需各调用一次 test_close。
 
-本地包安装：`npm install -g ./auto-scheduler-1.4.0.tgz`。MCP 命令 `auto-scheduler`，参数为空；Windows 宿主不能直接启动 .cmd 时使用 `node`，参数为 `npm root -g` 输出目录下的 `auto-scheduler/index.js` 绝对路径。更新后重启宿主。卸载：`npm uninstall -g auto-scheduler`。
+本地包安装：`npm install -g ./auto-scheduler-1.4.1.tgz`。MCP 命令 `auto-scheduler`，参数为空；Windows 宿主不能直接启动 .cmd 时使用 `node`，参数为 `npm root -g` 输出目录下的 `auto-scheduler/index.js` 绝对路径。更新后重启宿主。卸载：`npm uninstall -g auto-scheduler`。
 
 Node.js 22+，stdio。Windows、macOS、Linux 使用同一入口。在本目录执行 `npm ci`、`npm test`。宿主中注册服务名 `auto_scheduler`，command 为 `node`，args 为 `["/absolute/path/auto-scheduler/index.js"]`（Windows 可用 `C:/.../index.js`）。保持同一服务进程。未自动修改宿主配置。
 
 ## Pi 使用
 
 1. 用 codemode 的 `api` 确认实际工具名和返回结构。在隔离测试页面打开待测应用。
-2. 按 `pi-example.txt` 编写 codemode 函数体，替换页面文案和已批准的 driver。示例只演示帮助面板，不会自动执行。宿主负责识别下游业务失败、超时和脱敏；按实际 run_script 输出补充失败判断。不要动态执行模型提供的 JS。
-3. 将验收标准拆成独立需求，每个 id 一个可观测结果。需要全覆盖的边界值各建一个 id。actions 是候选而不是顺序；多步流程用 when 限制前置状态，或将固定步骤封装成一个 run_script。观察器必须只读。
+2. 按 `pi-example.txt` 编写 codemode 函数体，替换页面文案和已批准的 driver。示例只演示帮助面板，不会自动执行。宿主负责识别下游业务失败、超时和脱敏；按实际工具输出补充失败判断。不要动态执行模型提供的 JS。
+3. 将验收标准拆成独立需求，每个 id 一个可观测结果。需要全覆盖的边界值各建一个 id。actions 是候选而不是顺序；多步流程用 when 限制前置状态，或将固定步骤封装成一个经过审核的驱动函数。观察器必须只读。
 4. `test_plan({spec})` 返回 next。执行白名单调用，`test_step({id,token,data})` 提交结果，失败传 `data:null,error:"..."`。重复 token 被拒绝。中断后 `test_report({id})` 查看状态，写操作结果不明时不要重新派发。`test_close({id})` 释放内存。最多 32 个会话，不跨重启保存。
 
-## .NET 与浏览器联合验证
+## 可选：联合验证页面与后端
 
-在 drivers 中将 `orderState` 绑定到实际 dotnet-host 只读工具，`orderView` 绑定到 CDP 页面提取，均返回 `{totalCents:1234,ready:true}` 这样的最小 JSON。`refresh` 绑定到刷新测试订单视图的动作。下面的别名不是实际 MCP 工具名。
+如果已有只读 API 或其他可信数据源，可以用它核对页面显示的订单金额。将 `orderState` 绑定到后端查询，`orderView` 绑定到页面读取，两者都返回 `{totalCents:1234,ready:true}` 这样的最小 JSON。`refresh` 负责刷新测试订单视图。如果只有浏览器工具，可改为对照已知测试数据，用 `expected` 断言页面金额，无需连接后端。
 
 ```json
 {

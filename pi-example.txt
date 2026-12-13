@@ -9,16 +9,21 @@ const spec = {
   }]
 }
 // Fixed calls only: do not forward unchecked tool names or arbitrary script arguments.
+// Example: Chrome DevTools MCP registered as chrome_devtools. Replace these two bindings as needed.
+let helpUid
 const drivers = new Map([
   ["snapshot",async ()=>{
-    const r = await tools.mcp__cdp_trace_mcp__take_snapshot({depth:8})
+    helpUid = undefined
+    const r = await tools.mcp__chrome_devtools__take_snapshot({})
     if(r.isError) throw Error("snapshot failed")
-    return r.content.filter(c=>c.type==="text").map(c=>c.text).join("\n")
+    const page = r.content.filter(c=>c.type==="text").map(c=>c.text).join("\n")
+    const buttons = [...page.matchAll(/^\s*uid=(\S+)\s+button "帮助"/gm)]
+    if(buttons.length === 1) helpUid = buttons[0][1]
+    return page
   }],
   ["openHelp",async ()=>{
-    const r = await tools.mcp__cdp_trace_mcp__run_script({
-      steps:[{action:"click",target:"text:帮助"}],strict:true,screenshotOnFail:false
-    })
+    if(!helpUid) throw Error("expected one Help button")
+    const r = await tools.mcp__chrome_devtools__click({uid:helpUid})
     if(r.isError || r.structuredContent?.success===false || r.structuredContent?.ok===false)
       throw Error("click failed")
     return true

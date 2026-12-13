@@ -11,7 +11,7 @@ import { offline } from './offline.js'
 import { connectTester, drive } from './batch.js'
 import { Run, plan, conditions } from './engine.js'
 
-const server = new McpServer({ name: 'auto-scheduler', version: '1.4.0' })
+const server = new McpServer({ name: 'auto-scheduler', version: '1.4.1' })
 const runs = new Map()
 function register(name, description, inputSchema, fn) {
   server.registerTool(name, { description, inputSchema }, async (args, extra) => {
