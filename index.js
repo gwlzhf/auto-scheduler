@@ -1,0 +1,159 @@
+#!/usr/bin/env node
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
+import { z } from 'zod'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { Shrink } from './shrink.js'
+import { setTimeout as delay } from 'node:timers/promises'
+import { Campaign } from './campaign.js'
+import { offline } from './offline.js'
+import { Run, plan, conditions } from './engine.js'
+
+const server = new McpServer({ name: 'test-scheduler', version: '1.2.0' })
+const runs = new Map()
+function register(name, description, inputSchema, fn) {
+  server.registerTool(name, { description, inputSchema }, async (args, extra) => {
+    const result = JSON.parse(JSON.stringify(await fn(args, extra)))
+    return { structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result) }] }
+  })
+}
+const id = z.string().uuid()
+function get(id) {
+  const run = runs.get(id)
+  if (!run) throw Error('Unknown run')
+  return run
+}
+register(
+  'test_plan',
+  'Start a bounded test. Execute next through the host MCP allowlist, then call test_step.',
+  { spec: plan },
+  ({ spec }) => {
+    if (runs.size >= 32) throw Error('Close old runs first')
+    const run = new Run(spec)
+    runs.set(run.id, run)
+    return run.report()
+  },
+)
+register(
+  'test_step',
+  'Submit one MCP observation or action acknowledgement; never retry a write automatically.',
+  { id, token: id, data: z.json(), error: z.string().min(1).max(500).optional() },
+  (args) => {
+    const run = get(args.id)
+    run.submit(args)
+    const dir = process.env.TEST_SCHEDULER_EVIDENCE_DIR
+    if (dir && run.status === 'failed') {
+      try {
+        mkdirSync(dir, { recursive: true, mode: 0o700 })
+        const steps = run.trace.map(({ phase, state, elapsedMs, invariants, checks, selected }) => ({
+          phase,
+          state,
+          elapsedMs,
+          invariants,
+          checks,
+          action: selected && [
+            run.spec.requirements.findIndex((r) => r.id === selected.id),
+            selected.index,
+            selected.variant,
+          ],
+        }))
+        const { violation, index, invariant } = run.reason
+        writeFileSync(
+          join(dir, run.id + '.json'),
+          JSON.stringify({ violation, index, invariant, steps }),
+          { flag: 'wx', mode: 0o600 },
+        )
+        run.saved = true
+      } catch {
+        run.saved = false
+      }
+    }
+    return run.report()
+  },
+)
+register(
+  'test_shrink',
+  'Start bounded delta debugging. Only in an isolated fixture. Execute next.reset tool and submit {reset:true} via test_step before every trial.',
+  {
+    id,
+    reset: z.strictObject({
+      tool: z.string().min(1).max(128),
+      args: z.record(z.string(), z.unknown()),
+    }),
+    maxTrials: z.number().int().min(1).max(100).default(20),
+  },
+  ({ id, reset, maxTrials }) => {
+    if (runs.size >= 32) throw Error('Close old runs first')
+    const source = get(id)
+    const job = new Shrink(source instanceof Campaign ? source.run : source, reset, maxTrials)
+    runs.set(job.id, job)
+    return job.report()
+  },
+)
+register('test_report', 'Return coverage and ordered state/action trace.', { id }, ({ id }) => {
+  const run = get(id)
+  return {
+    ...run.report(),
+    trace: run.trace,
+    rounds: run.rounds,
+    evidenceSaved: run.saved,
+    graph: run.nodes && { nodes: [...run.nodes], edges: run.edges },
+  }
+})
+register('test_close', 'Discard run and pending step.', { id }, ({ id }) => ({
+  closed: runs.delete(id),
+}))
+register(
+  'test_campaign',
+  'Isolated multi-round exploration. Confirm a real fixture reset with {reset:true} before each round. All actions require replaySafe.',
+  {
+    spec: plan,
+    reset: z.strictObject({ tool: z.string().min(1), args: z.record(z.string(), z.unknown()) }),
+    maxRounds: z.number().int().min(1).max(50).default(8),
+    coverageKey: z
+      .string()
+      .regex(/^[a-zA-Z0-9_-]{1,64}$/)
+      .optional(),
+  },
+  (args) => {
+    if (runs.size >= 32) throw Error('Close old runs first')
+    const job = new Campaign(args)
+    if (job.path && [...runs.values()].some((r) => r.path === job.path))
+      throw Error('Coverage key already in use')
+    runs.set(job.id, job)
+    return job.report()
+  },
+)
+register(
+  'test_step_wait',
+  'Wait before collecting the next observation. Does not execute, submit or repeat an action.',
+  { id, token: id },
+  async ({ id, token }, { signal }) => {
+    const end = performance.now() + 25000
+    while (true) {
+      const result = get(id).report()
+      if (result.next?.token !== token || result.next.phase !== 'observe')
+        throw Error('Expected current observation token')
+      if (!result.next.waitMs || performance.now() >= end) return result
+      await delay(Math.min(result.next.waitMs, Math.max(1, end - performance.now())), undefined, {
+        signal,
+      })
+    }
+  },
+)
+register(
+  'test_replay',
+  'Offline only: recheck a completed record:true run or last campaign round. Optional shrink removes recorded action groups, not real-world effects.',
+  {
+    id,
+    checks: z.record(z.string(), conditions).optional(),
+    shrink: z.boolean().default(false),
+    maxTrials: z.number().int().min(1).max(100).default(40),
+  },
+  (args) => {
+    const run = get(args.id)
+    return offline(run instanceof Campaign ? run.run : run, args)
+  },
+)
+await server.connect(new StdioServerTransport())

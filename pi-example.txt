@@ -1,0 +1,50 @@
+// Pi codemode body. Register the scheduler as test_scheduler; verify tool names via api first.
+const spec = {
+  budget: 12,
+  observe: [{key:"ui",tool:"snapshot",args:{}}],
+  requirements: [{
+    id:"R1", goal:"展开帮助面板后显示使用说明",
+    actions:[{tool:"openHelp",args:{},when:{path:"ui",op:"contains",expected:"帮助"}}],
+    check:{path:"ui",op:"contains",expected:"使用说明"}, retries:2
+  }]
+}
+// Fixed calls only: do not forward unchecked tool names or arbitrary script arguments.
+const drivers = new Map([
+  ["snapshot",async ()=>{
+    const r = await tools.mcp__cdp_trace_mcp__take_snapshot({depth:8})
+    if(r.isError) throw Error("snapshot failed")
+    return r.content.filter(c=>c.type==="text").map(c=>c.text).join("\n")
+  }],
+  ["openHelp",async ()=>{
+    const r = await tools.mcp__cdp_trace_mcp__run_script({
+      steps:[{action:"click",target:"text:帮助"}],strict:true,screenshotOnFail:false
+    })
+    if(r.isError || r.structuredContent?.success===false || r.structuredContent?.ok===false)
+      throw Error("click failed")
+    return true
+  }]
+])
+function unpack(r) {
+  if(r.isError || !r.structuredContent) throw Error(JSON.stringify(r.content))
+  return r.structuredContent
+}
+let run = unpack(await tools.mcp__test_scheduler__test_plan({spec}))
+while(run.next) {
+  const {token,tool,waitMs} = run.next
+  if(waitMs) {
+    run = unpack(await tools.mcp__test_scheduler__test_step_wait({id:run.id,token}))
+    continue
+  }
+  let data = null, error
+  try {
+    const execute = drivers.get(tool)
+    if(!execute) throw Error("unapproved driver")
+    data = await execute()
+  } catch {
+    error = "driver failed: " + tool
+  }
+  run = unpack(await tools.mcp__test_scheduler__test_step({id:run.id,token,data,error}))
+}
+const report = unpack(await tools.mcp__test_scheduler__test_report({id:run.id}))
+await tools.mcp__test_scheduler__test_close({id:run.id})
+return report

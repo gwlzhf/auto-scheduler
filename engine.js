@@ -1,0 +1,362 @@
+import { z } from 'zod'
+import { randomUUID, createHmac, randomBytes } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
+
+const name = z.string().min(1).max(128)
+const value = z.union([z.string(), z.number(), z.boolean()])
+const predicate = z
+  .strictObject({
+    path: name,
+    label: name.optional(),
+    severity: z.enum(['warning', 'error', 'critical']).default('error'),
+    op: z.enum(['eq', 'contains', 'gte', 'lte']),
+    expected: value.optional(),
+    otherPath: name.optional(),
+  })
+  .refine(
+    (p) => (p.expected === undefined) !== (p.otherPath === undefined),
+    'Supply expected or otherPath',
+  )
+export const conditions = z.union([predicate, z.array(predicate).min(1).max(32)])
+const call = z.strictObject({ tool: name, args: z.record(z.string(), z.unknown()) })
+const boundary = z
+  .strictObject({
+    arg: name,
+    kind: z.enum(['text', 'integer']),
+    min: z.number().int().min(-1000000).max(1000000),
+    max: z.number().int().min(-1000000).max(1000000),
+  })
+  .refine(
+    (b) => b.min <= b.max && (b.kind === 'integer' || (b.min >= 0 && b.max <= 4096)),
+    'Invalid input range',
+  )
+const action = call.extend({
+  when: conditions.optional(),
+  after: name.optional(),
+  repeatable: z.boolean().default(false),
+  replaySafe: z.boolean().default(false),
+  boundary: boundary.optional(),
+  choices: z.strictObject({ arg: name, path: name, allow: z.array(value).min(1).max(32) }).optional(),
+})
+const duration = z.number().int().min(1).max(300000)
+export const plan = z
+  .strictObject({
+    seed: z.number().int().min(0).max(4294967295).default(1),
+    budget: z.number().int().min(1).max(500).default(50),
+    statePaths: z.array(name).min(1).max(64).optional(),
+    explore: z.boolean().default(false),
+    record: z.boolean().default(false),
+    disclose: z.array(name).max(32).default([]),
+    observe: z
+      .array(call.extend({ key: name }))
+      .min(1)
+      .max(10),
+    always: z.array(predicate).max(64).default([]),
+    requirements: z
+      .array(
+        z.strictObject({
+          id: name,
+          goal: name,
+          requires: z.array(name).max(50).default([]),
+          actions: z.array(action).min(1).max(30),
+          check: conditions,
+          retries: z.number().int().min(0).max(10).default(0),
+          withinMs: duration.optional(),
+          holdMs: duration.optional(),
+          pollMs: duration.default(200),
+        }),
+      )
+      .min(1)
+      .max(50),
+  })
+  .refine(
+    (p) =>
+      new Set(p.requirements.map((r) => r.id)).size === p.requirements.length &&
+      new Set(p.observe.map((o) => o.key)).size === p.observe.length,
+    'Duplicate id/key',
+  )
+  .refine((p) => {
+    const done = new Set()
+    for (const r of p.requirements)
+      if (r.actions.some((a) => a.after && !p.requirements.some((x) => x.id === a.after))) return false
+    for (let i = 0; i < p.requirements.length; i++)
+      for (const r of p.requirements) if (r.requires.every((id) => done.has(id))) done.add(r.id)
+    return done.size === p.requirements.length
+  }, 'Unknown dependency or cyclic requires')
+  .refine(
+    (p) =>
+      p.requirements.every(
+        (r) =>
+          (!r.holdMs || r.holdMs < r.withinMs) &&
+          r.actions.every((a) => !a.boundary || (a.repeatable && !a.choices)),
+      ),
+    'holdMs requires a longer withinMs; boundary requires repeatable and excludes choices',
+  )
+
+function read(state, path) {
+  return path.split('.').reduce((v, k) => (v != null && Object.hasOwn(v, k) ? v[k] : undefined), state)
+}
+const list = (p) => (Array.isArray(p) ? p : [p])
+function check(state, p) {
+  const a = read(state, p.path),
+    b = p.otherPath ? read(state, p.otherPath) : p.expected
+  if (a == null || b == null) return false
+  if (p.op === 'eq') return typeof a !== 'object' && a === b
+  if (p.op === 'contains') return typeof a === 'string' && typeof b === 'string' && a.includes(b)
+  return typeof a === 'number' && typeof b === 'number' && (p.op === 'gte' ? a >= b : a <= b)
+}
+// Keep only diagnostic types, never observed values, expected literals or driver errors.
+function evidence(state, conditions) {
+  return list(conditions).map((p, index) => ({
+    index,
+    op: p.op,
+    actualType: typeof read(state, p.path),
+    referenceType: typeof (p.otherPath ? read(state, p.otherPath) : p.expected),
+    pass: check(state, p),
+  }))
+}
+function variants(a) {
+  if (a.choices) return a.choices.allow
+  if (!a.boundary) return [undefined]
+  const { min, max, kind } = a.boundary
+  const points = [min - 1, min, min + 1, max - 1, max, max + 1]
+  return [
+    ...new Set(
+      kind === 'integer'
+        ? points
+        : ['', ' ', '中文🙂', ...points.filter((n) => n >= 0).map((n) => 'x'.repeat(n))],
+    ),
+  ]
+}
+function canonical(_, v) {
+  if (v && typeof v === 'object' && !Array.isArray(v))
+    return Object.fromEntries(
+      Object.keys(v)
+        .sort()
+        .map((k) => [k, v[k]]),
+    )
+  return v
+}
+export class Run {
+  constructor(spec, clock = () => performance.now(), replay = null) {
+    this.spec = plan.parse(spec)
+    this.clock = clock
+    this.frames = []
+    this.recordBytes = 0
+    this.origin = clock()
+    this.replay = replay
+    this.id = randomUUID()
+    this.seed = this.spec.seed
+    this.secret = randomBytes(32)
+    this.trace = []
+    this.sequence = []
+    this.nodes = new Set()
+    this.edges = []
+    this.visits = new Map()
+    this.discovered = new Set()
+    this.used = new Set()
+    this.passed = new Set()
+    this.observe()
+  }
+  observe(wait = 0) {
+    this.state = Object.create(null)
+    this.queue = [...this.spec.observe]
+    this.issue(this.queue.shift(), 'observe')
+    this.notBefore = this.clock() + wait
+  }
+  issue({ tool, args, key }, phase) {
+    if (this.trace.length >= this.spec.budget) return this.finish('incomplete', 'budget')
+    this.next = { token: randomUUID(), phase, tool, args, key, requirement: this.active?.id }
+  }
+  detail(p) {
+    if (!p) return {}
+    const visible = (path) => this.spec.disclose.includes(path)
+    const safe = (v) =>
+      typeof v === 'string'
+        ? v.slice(0, 128)
+        : typeof v === 'number' || typeof v === 'boolean'
+          ? v
+          : '[missing or non-scalar]'
+    return {
+      property: p.label ?? p.path,
+      path: p.path,
+      op: p.op,
+      severity: p.severity,
+      actual: visible(p.path) ? safe(read(this.state, p.path)) : '[redacted]',
+      expected:
+        visible(p.path) && (!p.otherPath || visible(p.otherPath))
+          ? safe(p.otherPath ? read(this.state, p.otherPath) : p.expected)
+          : '[redacted]',
+    }
+  }
+  finish(status, reason) {
+    this.next = undefined
+    this.status = status
+    this.reason = reason
+    this.state = null
+  }
+  report() {
+    const waitMs = Math.max(0, Math.ceil(this.notBefore - this.clock()))
+    return {
+      id: this.id,
+      status: this.status ?? 'running',
+      reason: this.reason,
+      calls: this.trace.length,
+      passed: [...this.passed],
+      pending: this.spec.requirements.filter((r) => !this.passed.has(r.id)).map((r) => r.id),
+      coverage: {
+        states: this.nodes.size,
+        discovered: this.discovered.size,
+        attempted: this.visits.size,
+      },
+      next: this.next && { ...this.next, ...(waitMs ? { waitMs } : {}) },
+    }
+  }
+  submit({ token, error, data }) {
+    if (!this.next || this.next.token !== token) throw Error('Stale or invalid step')
+    const now = this.clock()
+    if (!error && now < this.notBefore) throw Error('Observation too early; honor next.waitMs')
+    const { phase, key, tool, requirement } = this.next
+    const entry = { phase, key, tool, requirement }
+    this.trace.push(entry)
+    if (this.spec.record) {
+      const frame = {
+        ms: now - this.origin,
+        phase,
+        key,
+        step: this.sequence.length,
+        data: phase === 'observe' ? data : null,
+        error: !!error,
+      }
+      this.recordBytes += Buffer.byteLength(JSON.stringify(frame))
+      if (this.recordBytes > 8 * 1024 * 1024) return this.finish('error', 'recording exceeded 8 MiB')
+      this.frames.push(frame)
+    }
+    if (error) return this.finish('error', 'driver error')
+    if (this.active?.withinMs && now - this.start > this.active.withinMs)
+      return this.finish('failed', {
+        id: this.active.id,
+        violation: 'timeout',
+        ...this.lastMismatch,
+        elapsedMs: Math.round(now - this.start),
+      })
+    if (phase === 'act') return this.observe()
+    this.state[key] = data
+    if (this.queue.length) return this.issue(this.queue.shift(), 'observe')
+    const projection = this.spec.statePaths?.map((p) => read(this.state, p)) ?? this.state
+    const hash = createHmac('sha256', this.secret)
+      .update(JSON.stringify(projection, canonical))
+      .digest('hex')
+      .slice(0, 24)
+    this.nodes.add(hash)
+    entry.state = hash
+    if (this.source || (this.previous && this.previous !== hash)) {
+      this.edges.push({
+        from: this.source ?? this.previous,
+        to: hash,
+        action: this.source ? this.sequence.at(-1).ref : null,
+      })
+      this.source = null
+    }
+    this.previous = hash
+    entry.invariants = evidence(this.state, this.spec.always)
+    const invariant = entry.invariants.findIndex((x) => !x.pass)
+    if (invariant >= 0)
+      return this.finish('failed', {
+        invariant,
+        violation: 'invariant',
+        ...this.detail(this.spec.always[invariant]),
+      })
+    if (this.active && !this.verify(entry, now)) return
+    this.select(hash, entry)
+  }
+  verify(entry, now) {
+    const r = this.active
+    const elapsed = now - this.start
+    entry.elapsedMs = Math.round(elapsed)
+    entry.checks = evidence(this.state, r.check)
+    const bad = entry.checks.findIndex((x) => !x.pass)
+    this.lastMismatch = this.detail(list(r.check)[bad])
+    if (bad < 0) this.since ??= now
+    else this.since = undefined
+    if (bad >= 0 || now - this.since < (r.holdMs ?? 0)) {
+      if (r.withinMs && elapsed < r.withinMs) this.observe(Math.min(r.pollMs, r.withinMs - elapsed))
+      else if (!r.withinMs && this.remaining-- > 0) this.observe()
+      else
+        this.finish('failed', {
+          id: r.id,
+          violation: r.withinMs ? 'timeout' : 'check',
+          index: bad,
+          ...this.lastMismatch,
+        })
+      return false
+    }
+    this.lastVerified = r.id
+    this.passed.add(r.id)
+    entry.verified = r.id
+    this.active = undefined
+    return true
+  }
+  select(hash, entry) {
+    const complete = this.passed.size === this.spec.requirements.length
+    if (this.replay && this.sequence.length === this.replay.length)
+      return complete ? this.finish('passed') : this.finish('incomplete', 'replay exhausted')
+    let best
+    const forced = this.branch?.prefix[this.sequence.length]
+    if (forced && forced.hash !== hash) return this.finish('incomplete', 'reset state diverged')
+    for (const r of this.spec.requirements) {
+      if (!r.requires.every((id) => this.passed.has(id))) continue
+      r.actions.forEach((a, index) => {
+        if (a.after && a.after !== this.lastVerified) return
+        if (a.when && !list(a.when).every((p) => check(this.state, p))) return
+        const available = a.choices && read(this.state, a.choices.path)
+        variants(a).forEach((value, variant) => {
+          if (a.choices && (!Array.isArray(available) || !available.includes(value))) return
+          const ref = { id: r.id, index, variant }
+          const key = JSON.stringify(ref),
+            edge = hash + key
+          if (!a.repeatable && this.used.has(JSON.stringify([r.id, index]))) return
+          if (!this.replay && this.passed.has(r.id) && !a.repeatable) return
+          this.discovered.add(edge)
+          const visits = this.visits.get(edge) ?? 0
+          if (this.replay) {
+            if (!isDeepStrictEqual(ref, this.replay[this.sequence.length])) return
+          } else {
+            if (complete && (!this.spec.explore || visits)) return
+          }
+          if (this.branch) {
+            if (forced && !isDeepStrictEqual(forced.ref, ref)) return
+            if (!forced) this.branch.offer(this.sequence, hash, ref, edge)
+          }
+          this.seed = (Math.imul(this.seed, 1664525) + 1013904223) >>> 0
+          const score =
+            (this.passed.has(r.id) ? 1000 : 0) +
+            visits +
+            (this.branch?.seen.has(edge) ? 500 : 0) +
+            this.seed / 4294967296
+          if (!best || score < best.score) best = { score, r, a, value, ref, edge, key, visits }
+        })
+      })
+    }
+    if (!best)
+      return complete && !this.replay
+        ? this.finish('passed')
+        : this.finish('incomplete', 'no enabled action')
+    const { r, a, ref, value, edge, key, visits } = best
+    this.lastMismatch = undefined
+    this.visits.set(edge, visits + 1)
+    this.used.add(JSON.stringify([r.id, ref.index]))
+    this.source = hash
+    this.active = r
+    this.remaining = r.retries
+    this.since = undefined
+    this.start = this.clock()
+    entry.selected = ref
+    const generator = a.boundary ?? a.choices
+    this.issue(
+      { tool: a.tool, args: generator ? { ...a.args, [generator.arg]: value } : a.args },
+      'act',
+    )
+    if (this.next) this.sequence.push({ ref, safe: a.replaySafe, hash, edge })
+  }
+}

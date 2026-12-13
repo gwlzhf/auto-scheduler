@@ -1,0 +1,81 @@
+# Test Scheduler MCP 1.2.0
+
+[GitHub Releases](https://github.com/gwlzhf/auto-scheduler/releases) 提供安装包及 SHA-256 校验文件。下载后用 `sha256sum -c test-scheduler-1.2.0.tgz.sha256` 或 PowerShell `Get-FileHash .\test-scheduler-1.2.0.tgz` 比对，再运行 `npm install -g ./test-scheduler-1.2.0.tgz`。
+
+## 维护与发布
+
+推送 main 或提交 PR 时运行三平台测试。发布时同步更新 package.json、package-lock.json、index.js 中的版本，提交并推送 main，再执行 `git tag v1.2.0` 和 `git push origin v1.2.0`（替换为新版本号）。仅匹配版本的 v 标签且全部测试通过才创建 GitHub Release，不执行 npm publish。
+
+## 1.2：回溯与离线分析
+
+安装见下方，原有 test_plan/test_step/test_report/test_close/test_shrink 兼容。新增：
+
+- test_campaign({spec, reset:{tool:"resetFixture",args:{}}, maxRounds:8, coverageKey:"chat_fixture"})：每轮从 reset 开始，宿主真实恢复初始状态才可提交 data:{reset:true}，否则立即停止。只允许隔离环境，所有动作必须 replaySafe:true。不要用真实发送/支付动作。通过 test_step 驱动，test_report.rounds 查看各轮动作和结果；详细 trace 与离线记录只保留当前轮。遇到失败停止，未探索完且轮次耗尽返回 incomplete。每轮独立 budget，最多 50 轮，待探索队列上限 2048。
+- 回溯使用重置 + 前缀重放，逐步比较状态哈希并重验 guard；状态偏离时停止。statePaths 应覆盖决定后续分支的稳定业务字段，忽略时间、随机 ID。覆盖单位是状态、需求、动作和变体，不穷举等价路径。可选 coverageKey 需要服务环境变量 TEST_SCHEDULER_COVERAGE_DIR；按键和计划指纹在本地保存累计节点、尝试过的边及哈希盐。用专用私有目录，需求 ID 不放敏感数据。每轮结束写入，同键仅限单进程使用。再次运行优先未尝试边，不恢复中断会话。
+- test_step_wait({id,token})：如果 next.waitMs 大于零，先调用它，再按返回 next 读取观测。单次最多等待 25 秒，仍有 waitMs 则继续等待。服务端异步计时，不消耗步骤，不触发动作。参见 pi-example.txt。
+- test_replay({id,checks:{send:{path:"ui.reply",op:"eq",expected:"WRONG"}},shrink:true,maxTrials:40})：仅在原计划 record:true、完成且尚未 close 时使用，checks 按需求 ID 替换断言，可省略。记录只保存在内存，每轮最多 8 MiB，宿主应先脱敏。按原采样时间虚拟回放，不执行任何 MCP 动作。样本不足不能推定超时。离线缩减删除动作及其观测组，重验条件和依赖；reduced 是能解释记录中失败的子序列，并不证明真实环境删除这些操作仍失败。真实缩减另用 test_shrink。
+- 需求 requires:["draft","clear"] 要求先前均已验证，动作 after:"clear" 要求紧接最近通过的需求。断言支持 label 和 severity（warning/error/critical，均会判失败）。reason 返回路径及语义信息，默认隐藏值。只有显式加入 spec.disclose 的非敏感标量路径才显示实际值和预期值，字符串截断到 128 字符。响应仍需按敏感数据处理。
+
+隔离测试计划示例，给 test_campaign 的 spec。宿主提供 snapshot、type、clear 和 resetFixture 白名单实现。每次 type 后 snapshot 必须返回 {empty:false}，重置和清空后返回 {empty:true}。
+
+```json
+{
+  "record":true,
+  "observe":[{"key":"ui","tool":"snapshot","args":{}}],
+  "requirements":[
+    {"id":"draft","goal":"输入草稿","actions":[{"tool":"type","args":{"text":"A"},"replaySafe":true},{"tool":"type","args":{"text":"B"},"replaySafe":true}],"check":{"path":"ui.empty","op":"eq","expected":false}},
+    {"id":"clear","goal":"清空","requires":["draft"],"actions":[{"tool":"clear","args":{},"after":"draft","replaySafe":true}],"check":{"label":"清空后为空","path":"ui.empty","op":"eq","expected":true}}
+  ]
+}
+```
+
+
+## 1.1 探索与时序
+
+兼容 1.0 单条件计划。建议先用只读或隔离环境。以下是 Demo 证据契约，工具名由宿主绑定，不会自动发送。observe 返回 {ui:...} 中的内层对象（例如界面适配器返回 {empty:true,reply:"..."}），网络适配器只统计当前轮次的后端请求。宿主负责排除历史回复，不能把输入回显当成答案。
+
+```json
+{
+  "budget":100,
+  "observe":[{"key":"ui","tool":"readChat","args":{}},{"key":"net","tool":"readTurn","args":{}}],
+  "statePaths":["ui.empty","ui.busy","net.count"],
+  "always":[{"path":"net.count","op":"lte","expected":1}],
+  "requirements":[{
+    "id":"L1","goal":"单次提交，后端接收并得到正确助手回复",
+    "actions":[{"tool":"sendOnce","args":{"text":"你好，请只回复 TEST_OK"},"when":{"path":"ui.empty","op":"eq","expected":true}}],
+    "check":[{"path":"net.count","op":"eq","expected":1},{"path":"net.status","op":"eq","expected":200},{"path":"ui.reply","op":"eq","expected":"TEST_OK"},{"path":"ui.busy","op":"eq","expected":false}],
+    "withinMs":15000,"pollMs":400,"holdMs":800
+  }]
+}
+```
+
+- check 和 when 数组取 AND。withinMs 从动作派发时按单调时钟计时，包含执行和读取耗时，优先于 retries。宿主须在读取前等待 next.waitMs（毫秒），提前提交会被拒绝。holdMs 要求连续采样通过，中途失败重新计时。每轮检查 always，无法发现采样间瞬态。逾期在下一次提交时判定，宿主需另设 MCP 调用超时。
+- explore:true 在需求已满足后继续试当前节点未走过的 repeatable 动作，不自动回溯。statePaths 忽略时间戳等噪声，仅影响图，不影响断言。test_report.graph 包含节点、迁移和动作引用，action:null 表示等待期间状态变化。coverage 是已发现及尝试的状态动作对，非全局覆盖率。状态哈希每次会话独立加密钥。
+- 动作可加 "choices":{"path":"ui.enabled","arg":"target","allow":["搜索","清空"]}，从观测数组和白名单的交集生成参数；或 "boundary":{"arg":"size","kind":"integer","min":1,"max":8} 配合 repeatable:true 生成上下界及相邻值。text 类型按长度生成，另含空串、空格、Unicode。驱动须验证并使用 next.args；禁止透传任意脚本。不同预期分开定义需求。
+- 设置服务环境变量 TEST_SCHEDULER_EVIDENCE_DIR 后，属性失败时写入 <id>.json，test_report.evidenceSaved 标示结果。只保存类型、条件索引、判断、计时、编号和状态摘要，不保存输入、实际值、错误文本。运行中的 next.args 和内存报告不是脱敏文件。
+- 仅隔离环境中，对所有参与动作均声明 replaySafe:true 的失败计划调用 test_shrink({id,reset:{tool:"fixtureReset",args:{}},maxTrials:20})。用返回的新 id 继续 test_step 循环；每次 phase:reset 必须实际重置成功后提交 data:{reset:true}，其余阶段同普通测试。先复现原失败，再分块删除，直到单步删除也不能复现或达到试验预算。reduced 返回原计划的需求 id、动作 index、变体 variant（从零开始），不是全局最短保证。每轮各有原计划 budget；不要对真实消息发送、支付等操作启用。关闭原任务和缩减任务需各调用一次 test_close。
+
+本地包安装：`npm install -g ./test-scheduler-1.2.0.tgz`。MCP 命令 `test-scheduler`，参数为空；Windows 宿主不能直接启动 .cmd 时使用 `node`，参数为 `npm root -g` 输出目录下的 `test-scheduler/index.js` 绝对路径。更新后重启宿主。卸载：`npm uninstall -g test-scheduler`。
+
+Node.js 22+，stdio。Windows、macOS、Linux 使用同一入口。在本目录执行 `npm ci`、`npm test`。宿主中注册服务名 `test_scheduler`，command 为 `node`，args 为 `["/absolute/path/test-scheduler/index.js"]`（Windows 可用 `C:/.../index.js`）。保持同一服务进程。未自动修改宿主配置。
+
+## Pi 使用
+
+1. 用 codemode 的 `api` 确认实际工具名和返回结构。在隔离测试页面打开待测应用。
+2. 按 `pi-example.txt` 编写 codemode 函数体，替换页面文案和已批准的 driver。示例只演示帮助面板，不会自动执行。宿主负责识别下游业务失败、超时和脱敏；按实际 run_script 输出补充失败判断。不要动态执行模型提供的 JS。
+3. 将验收标准拆成独立需求，每个 id 一个可观测结果。需要全覆盖的边界值各建一个 id。actions 是候选而不是顺序；多步流程用 when 限制前置状态，或将固定步骤封装成一个 run_script。观察器必须只读。
+4. `test_plan({spec})` 返回 next。执行白名单调用，`test_step({id,token,data})` 提交结果，失败传 `data:null,error:"..."`。重复 token 被拒绝。中断后 `test_report({id})` 查看状态，写操作结果不明时不要重新派发。`test_close({id})` 释放内存。最多 32 个会话，不跨重启保存。
+
+## .NET 与浏览器联合验证
+
+在 drivers 中将 `orderState` 绑定到实际 dotnet-host 只读工具，`orderView` 绑定到 CDP 页面提取，均返回 `{totalCents:1234,ready:true}` 这样的最小 JSON。`refresh` 绑定到刷新测试订单视图的动作。下面的别名不是实际 MCP 工具名。
+
+```json
+{
+  "observe":[{"key":"ui","tool":"orderView","args":{}},{"key":"server","tool":"orderState","args":{}}],
+  "always":[{"path":"server.totalCents","op":"gte","expected":0}],
+  "requirements":[{"id":"R1","goal":"刷新后订单金额一致","actions":[{"tool":"refresh","args":{},"when":{"path":"server.ready","op":"eq","expected":true}}],"check":{"path":"ui.totalCents","op":"eq","otherPath":"server.totalCents"},"retries":2}]
+}
+```
+
+每轮完整观察后检查 always，再检查当前需求。支持 eq、contains、gte、lte；点路径缺失不满足条件。retries 只重采样，不重发动作，不代表秒数。跨服务采样非原子。优先未覆盖需求，再选当前状态下访问少的动作，seed 打破平局。已通过需求仅允许显式 repeatable:true 的安全动作再次参与。默认 budget 50 次下游调用，耗尽或无可用动作返回 incomplete。passed 只说明每项至少一次满足，不代表全部候选路径已测。轨迹记录状态摘要与动作索引，不是完整回放文件。调度器不自行连接下游或解析自然语言。

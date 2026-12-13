@@ -1,0 +1,24 @@
+{
+  "name": "test-scheduler",
+  "version": "1.2.0",
+  "description": "Requirement-driven MCP test scheduler for Pi codemode",
+  "bin": { "test-scheduler": "index.js" },
+  "files": ["index.js", "engine.js", "shrink.js", "campaign.js", "offline.js", "pi-example.txt"],
+  "private": true,
+  "main": "index.js",
+  "scripts": {
+    "test": "node --test",
+    "start": "node index.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  }
+}
