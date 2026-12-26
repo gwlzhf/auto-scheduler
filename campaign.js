@@ -97,6 +97,20 @@ export class Campaign {
   report(withMatrix = false) {
     const rows = withMatrix && this.run && !this.run.status ? structuredClone(this.rows) : this.rows
     if (rows !== this.rows) this.mergeRows(this.run, rows)
+    const next = this.run?.report().next ?? this.next
+    if (this.spec.compact && !withMatrix) {
+      if (!this.status) return { id: this.id, status: 'running', round: this.rounds.length + 1, next }
+      const { summary, gaps } = matrix(rows)
+      return {
+        id: this.id,
+        status: this.status,
+        reason: this.reason,
+        calls: this.calls,
+        round: this.rounds.length,
+        summary,
+        gaps,
+      }
+    }
     return {
       id: this.id,
       status: this.status ?? 'running',
@@ -110,7 +124,7 @@ export class Campaign {
         pending: this.frontier.size,
         saved: this.saved,
       },
-      next: this.run?.report().next ?? this.next,
+      next,
     }
   }
   get trace() {

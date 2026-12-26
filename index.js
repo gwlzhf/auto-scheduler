@@ -11,12 +11,29 @@ import { offline } from './offline.js'
 import { connectTester, drive } from './batch.js'
 import { Run, plan, conditions } from './engine.js'
 
-const server = new McpServer({ name: 'auto-scheduler', version: '1.4.1' })
+const modeArg = process.argv.find((a) => a.startsWith('--mode='))?.slice(7)
+const mode = modeArg ?? process.env.TEST_SCHEDULER_MODE ?? 'all'
+if (!['all', 'plan', 'campaign', 'batch'].includes(mode))
+  throw Error('Invalid TEST_SCHEDULER_MODE: ' + mode)
+const enabled = {
+  all: null,
+  plan: new Set(['test_plan', 'test_step', 'test_step_wait', 'test_report', 'test_close']),
+  campaign: new Set(['test_campaign', 'test_step', 'test_step_wait', 'test_report', 'test_close', 'test_shrink', 'test_replay']),
+  batch: new Set(['test_batch', 'test_report', 'test_close']),
+}[mode]
+const responseModeArg = process.argv.find((a) => a.startsWith('--response-mode='))?.slice(16)
+const responseMode = responseModeArg ?? process.env.TEST_SCHEDULER_RESPONSE_MODE ?? 'both'
+if (!['both', 'text'].includes(responseMode))
+  throw Error('Invalid TEST_SCHEDULER_RESPONSE_MODE: ' + responseMode)
+
+const server = new McpServer({ name: 'auto-scheduler', version: '1.4.2' })
 const runs = new Map()
 function register(name, description, inputSchema, fn) {
+  if (enabled && !enabled.has(name)) return
   server.registerTool(name, { description, inputSchema }, async (args, extra) => {
     const result = JSON.parse(JSON.stringify(await fn(args, extra)))
-    return { structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result) }] }
+    const content = [{ type: 'text', text: JSON.stringify(result) }]
+    return responseMode === 'text' ? { content } : { structuredContent: result, content }
   })
 }
 const id = z.string().uuid()
@@ -125,15 +142,35 @@ register(
 register(
   'test_report',
   'Return requirement matrix, gaps, coverage and ordered state/action trace.',
-  { id },
-  ({ id }) => {
+  {
+    id,
+    includeMatrix: z.boolean().optional(),
+    includeTrace: z.boolean().optional(),
+    includeGraph: z.boolean().optional(),
+    includeRounds: z.boolean().optional(),
+    traceTail: z.number().int().min(1).max(500).optional(),
+    onlyGaps: z.boolean().default(false),
+  },
+  ({ id, includeMatrix, includeTrace, includeGraph, includeRounds, traceTail, onlyGaps }) => {
     const run = get(id)
+    const compact = Boolean(run.spec?.compact)
+    const withMatrix = onlyGaps ? false : (includeMatrix ?? !compact)
+    const withTrace = includeTrace ?? (traceTail !== undefined || !compact)
+    const withGraph = includeGraph ?? !compact
+    const withRounds = includeRounds ?? !compact
+    const base = run.report(withMatrix)
+    if (onlyGaps && base.matrix) delete base.matrix
+    const trace = withTrace
+      ? traceTail !== undefined
+        ? run.trace.slice(-traceTail)
+        : run.trace
+      : undefined
     return {
-      ...run.report(true),
-      trace: run.trace,
-      rounds: run.rounds,
-      evidenceSaved: run.saved,
-      graph: run.nodes && { nodes: [...run.nodes], edges: run.edges },
+      ...base,
+      ...(trace !== undefined ? { trace } : {}),
+      ...(withRounds && run.rounds !== undefined ? { rounds: run.rounds } : {}),
+      ...(run.saved !== undefined ? { evidenceSaved: run.saved } : {}),
+      ...(withGraph && run.nodes ? { graph: { nodes: [...run.nodes], edges: run.edges } } : {}),
     }
   },
 )

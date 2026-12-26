@@ -1,6 +1,7 @@
 // Pi codemode body. Register the scheduler as auto_scheduler; verify tool names via api first.
 const spec = {
   budget: 12,
+  compact: true,
   observe: [{key:"ui",tool:"snapshot",args:{}}],
   requirements: [{
     id:"R1", goal:"展开帮助面板后显示使用说明",
@@ -54,9 +55,9 @@ while(run.next) {
   }
   run = unpack(await tools.mcp__auto_scheduler__test_step({id:run.id,token,data,error}))
 }
-const report = unpack(await tools.mcp__auto_scheduler__test_report({id:run.id}))
-// Review summary, gaps, and untried alternatives before proposing additional scenarios.
-return report
+const report = unpack(await tools.mcp__auto_scheduler__test_report({id:run.id,onlyGaps:true,includeTrace:false,includeGraph:false}))
+// Return only minimal summary & gaps to save tokens; fetch traceTail only when debugging failures.
+return {status:report.status,reason:report.reason,summary:report.summary,gaps:report.gaps}
 } finally {
   // Keep interrupted runs for test_report; never blindly repeat a pending write.
   if(run.status!=="running") await tools.mcp__auto_scheduler__test_close({id:run.id})

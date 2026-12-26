@@ -39,6 +39,7 @@ const action = call.extend({
   after: name.optional(),
   repeatable: z.boolean().default(false),
   replaySafe: z.boolean().default(false),
+  observeKeys: z.array(name).min(1).max(10).optional(),
   discover: z.strictObject({ path: name, arg: name }).optional(),
   boundary: boundary.optional(),
   choices: z
@@ -56,6 +57,7 @@ export const plan = z
     diagnostics: name.optional(),
     capture: capture.optional(),
     record: z.boolean().default(false),
+    compact: z.boolean().default(false),
     disclose: z.array(name).max(32).default([]),
     observe: z
       .array(call.extend({ key: name }))
@@ -121,6 +123,12 @@ export const plan = z
       ),
     'holdMs requires a longer withinMs; boundary/discover require repeatable and exclude other generators',
   )
+  .refine((p) => {
+    const keys = new Set(p.observe.map((o) => o.key))
+    return p.requirements.every((r) =>
+      r.actions.every((a) => !a.observeKeys || a.observeKeys.every((k) => keys.has(k))),
+    )
+  }, 'Unknown observeKeys entry')
 
 function read(state, path) {
   return path
@@ -223,9 +231,14 @@ export class Run {
     this.passed = new Set()
     this.observe()
   }
-  observe(wait = 0) {
-    this.state = Object.create(null)
-    this.queue = [...this.spec.observe]
+  observe(wait = 0, keys = null) {
+    if (keys && this.lastFullState) {
+      this.state = { ...this.lastFullState }
+      this.queue = this.spec.observe.filter((o) => keys.includes(o.key))
+    } else {
+      this.state = Object.create(null)
+      this.queue = [...this.spec.observe]
+    }
     this.issue(this.queue.shift(), 'observe')
     this.notBefore = this.clock() + wait
   }
@@ -273,6 +286,8 @@ export class Run {
     this.status = status
     this.reason = reason
     this.state = null
+    this.lastFullState = null
+    this.activeObserveKeys = null
     this.snapshots.clear()
   }
   coverageRows() {
@@ -303,6 +318,12 @@ export class Run {
   }
   report(withMatrix = false) {
     const waitMs = Math.max(0, Math.ceil(this.notBefore - this.clock()))
+    const next = this.next && { ...this.next, ...(waitMs ? { waitMs } : {}) }
+    if (this.spec.compact && !withMatrix) {
+      if (!this.status) return { id: this.id, status: 'running', next }
+      const { summary, gaps } = matrix(this.coverageRows())
+      return { id: this.id, status: this.status, reason: this.reason, calls: this.trace.length, summary, gaps }
+    }
     return {
       id: this.id,
       status: this.status ?? 'running',
@@ -316,7 +337,7 @@ export class Run {
         discovered: this.discovered.size,
         attempted: this.visits.size,
       },
-      next: this.next && { ...this.next, ...(waitMs ? { waitMs } : {}) },
+      next,
     }
   }
   submit({ token, error, data }) {
@@ -348,9 +369,10 @@ export class Run {
         ...this.lastMismatch,
         elapsedMs: Math.round(now - this.start),
       })
-    if (phase === 'act') return this.observe()
+    if (phase === 'act') return this.observe(0, this.activeObserveKeys)
     this.state[key] = data
     if (this.queue.length) return this.issue(this.queue.shift(), 'observe')
+    this.lastFullState = { ...this.state }
     if (!this.sequence.length && !this.capture(this.spec.capture, entry)) return
     const projection = this.spec.statePaths?.map((p) => read(this.state, p)) ?? this.state
     const hash = createHmac('sha256', this.secret)
@@ -406,8 +428,9 @@ export class Run {
     if (bad < 0) this.since ??= now
     else this.since = undefined
     if (bad >= 0 || now - this.since < (r.holdMs ?? 0)) {
-      if (r.withinMs && elapsed < r.withinMs) this.observe(Math.min(r.pollMs, r.withinMs - elapsed))
-      else if (!r.withinMs && this.remaining-- > 0) this.observe()
+      if (r.withinMs && elapsed < r.withinMs)
+        this.observe(Math.min(r.pollMs, r.withinMs - elapsed), this.activeObserveKeys)
+      else if (!r.withinMs && this.remaining-- > 0) this.observe(0, this.activeObserveKeys)
       else
         this.finish('failed', {
           id: r.id,
@@ -421,6 +444,7 @@ export class Run {
     this.passed.add(r.id)
     entry.verified = r.id
     this.active = undefined
+    this.activeObserveKeys = null
     return true
   }
   select(hash, entry) {
@@ -508,6 +532,7 @@ export class Run {
     this.used.add(JSON.stringify([r.id, ref.index]))
     this.source = hash
     this.active = r
+    this.activeObserveKeys = a.observeKeys ?? null
     this.remaining = r.retries
     this.since = undefined
     this.start = this.clock()
